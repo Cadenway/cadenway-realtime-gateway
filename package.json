@@ -27,8 +27,8 @@
   },
   "dependencies": {
     "@cadenway/contracts": "0.51.0",
-    "@cadenway/nest-common": "0.10.0",
-    "@cadenway/nest-messaging": "0.6.0",
+    "@cadenway/nest-common": "0.15.0",
+    "@cadenway/nest-messaging": "0.10.0",
     "@nestjs/common": "^12.4.2",
     "@nestjs/core": "^12.4.2",
     "@nestjs/platform-express": "^12.4.2",
