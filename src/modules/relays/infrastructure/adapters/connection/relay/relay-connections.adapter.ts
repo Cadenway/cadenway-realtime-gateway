@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 
 import type { ListTasksNotice } from '../../../../application/models/relay/list-tasks-notice.model.js';
+import type { MemberStatusMessageNotice } from '../../../../application/models/relay/member-status-message-notice.model.js';
 import type { ConnectionRecipients } from '../../../../../connection/public/connection/connection-recipients.js';
 import type { PersonalNotice } from '../../../../application/models/relay/personal-notice.model.js';
 import type { PersonalNoticeSubject } from '../../../../application/models/relay/personal-notice-subject.model.js';
@@ -10,14 +11,13 @@ import type { TaskPlacement } from '../../../../application/models/relay/task-pl
 import type { RelayInvalidationPort } from '../../../../application/ports/outbound/connection/relay/relay-invalidation.port.js';
 import type { PersonalRelayPort } from '../../../../application/ports/outbound/connection/relay/personal-relay.port.js';
 import type { ListTasksRelayPort } from '../../../../application/ports/outbound/connection/relay/list-tasks-relay.port.js';
+import type { StatusMessageRelayPort } from '../../../../application/ports/outbound/connection/relay/status-message-relay.port.js';
 import type { TaskRelayPort } from '../../../../application/ports/outbound/connection/relay/task-relay.port.js';
 
-function noticeId(factId: string): string {
+/** UUID version 5 of a name in the URL namespace, as the browser contract derives notice IDs. */
+function noticeId(name: string): string {
   const namespace = Buffer.from('6ba7b8119dad11d180b400c04fd430c8', 'hex');
-  const hash = createHash('sha1')
-    .update(namespace)
-    .update(`urn:cadenway:list.tasks-changed.v1:${factId}`)
-    .digest();
+  const hash = createHash('sha1').update(namespace).update(name).digest();
   hash[6] = ((hash[6] ?? 0) & 0x0f) | 0x50;
   hash[8] = ((hash[8] ?? 0) & 0x3f) | 0x80;
   const hex = hash.subarray(0, 16).toString('hex');
@@ -26,7 +26,12 @@ function noticeId(factId: string): string {
 
 /** Adapts relay operations to the connection capability's authorized public entry point. */
 export class RelayConnectionsAdapter
-  implements TaskRelayPort, RelayInvalidationPort, PersonalRelayPort, ListTasksRelayPort
+  implements
+    TaskRelayPort,
+    RelayInvalidationPort,
+    PersonalRelayPort,
+    ListTasksRelayPort,
+    StatusMessageRelayPort
 {
   // #region Constructor
   /** Binds the cluster-wide connection registry and targeted Socket.IO transport. */
@@ -64,7 +69,12 @@ export class RelayConnectionsAdapter
 
   /** Derives the stable URL namespace UUID required by the browser contract. */
   public listTasksNoticeId(factId: string): string {
-    return noticeId(factId);
+    return noticeId(`urn:cadenway:list.tasks-changed.v1:${factId}`);
+  }
+
+  /** Derives a per-organization ID that never equals the fact ID the personal notice keeps. */
+  public memberStatusMessageNoticeId(organizationId: string, factId: string): string {
+    return noticeId(`urn:cadenway:member.status-message-changed.v1:${organizationId}:${factId}`);
   }
 
   /** Checks current list access through the same path as a room join. */
@@ -139,6 +149,33 @@ export class RelayConnectionsAdapter
     userId: string,
   ): Promise<readonly RelayRecipient[]> {
     return this.connections.readAccount(organizationId, userId);
+  }
+
+  /** Reads the account's ready connections in every organization, never from a client ID. */
+  public accountRecipientsEverywhere(userId: string): Promise<readonly RelayRecipient[]> {
+    return this.connections.readAccountEverywhere(userId);
+  }
+
+  /** Streams only the organization's own ready connections. */
+  public organizationRecipients(
+    organizationId: string,
+    signal: AbortSignal,
+  ): AsyncIterable<readonly RelayRecipient[]> {
+    return this.connections.scanOrganization(organizationId, signal);
+  }
+
+  /** Emits only through the recipient's own organization room after the fence check in Redis. */
+  public deliverOrganization(
+    recipient: RelayRecipient,
+    fence: string,
+    notice: MemberStatusMessageNotice,
+  ): Promise<boolean> {
+    return this.connections.deliver(
+      recipient,
+      `org:${recipient.session.organizationId}`,
+      fence,
+      notice,
+    );
   }
 
   /** Asks Task for the subject's current visibility as the recipient's account. */

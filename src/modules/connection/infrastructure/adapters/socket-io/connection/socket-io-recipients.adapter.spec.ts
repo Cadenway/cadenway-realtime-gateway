@@ -121,6 +121,26 @@ describe('owning socket replica', () => {
     expect(remoteDirectory).not.toHaveBeenCalled();
   });
 
+  it('pages an organization room and refuses a personal room as a discovery index', async () => {
+    const room = `org:${organizationId}`;
+    const local = socket('a00', [room]);
+    const { receiver, requestPages } = replica([local], new Map([[room, new Set([local.id])]]));
+    const pages: string[][] = [];
+
+    for await (const page of receiver.scan(room, new AbortController().signal)) {
+      pages.push(page.map(({ socketId }) => socketId));
+    }
+
+    expect(pages).toEqual([['a00']]);
+    expect(requestPages).toHaveBeenCalledExactlyOnceWith('cadenway:recipient-page:v1', room, '');
+    await expect(
+      receiver
+        .scan(`member:${organizationId}`, new AbortController().signal)
+        [Symbol.asyncIterator]()
+        .next(),
+    ).rejects.toThrow();
+  });
+
   it('rejects an incomplete replica response and lets the broker retry', async () => {
     const { receiver, requestPages } = replica([]);
     requestPages.mockResolvedValue([{ recipients: [], hasMore: true }]);

@@ -88,6 +88,7 @@ describe('appConfigSchema', () => {
       IDENTITY_SERVICE_URL: 'http://localhost:3010',
       TASK_SERVICE_URL: 'http://localhost:3013',
       REALTIME_PAGED_RECIPIENTS_ENABLED: false,
+      REALTIME_STATUS_MESSAGE_RELAYS_ENABLED: false,
       NATS_URL: 'nats://localhost:4222',
       NATS_USER: 'realtime-gateway',
       NATS_PASSWORD: 'realtimegateway',
@@ -102,6 +103,14 @@ describe('appConfigSchema', () => {
       validEnvironment({ REALTIME_PAGED_RECIPIENTS_ENABLED: 'true' }),
     );
     expect(enabled.REALTIME_PAGED_RECIPIENTS_ENABLED).toBe(true);
+  });
+
+  it('enables status message relays only through their explicit switch', () => {
+    const enabled = loadConfig(
+      appConfigSchema,
+      validEnvironment({ REALTIME_STATUS_MESSAGE_RELAYS_ENABLED: 'true' }),
+    );
+    expect(enabled.REALTIME_STATUS_MESSAGE_RELAYS_ENABLED).toBe(true);
   });
 
   it('reads the broker of the gateway with the rules of the messaging package', () => {

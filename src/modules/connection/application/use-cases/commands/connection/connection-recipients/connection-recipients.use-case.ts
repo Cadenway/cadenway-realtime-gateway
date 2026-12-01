@@ -38,13 +38,23 @@ export class ConnectionRecipients {
 
   /**
    * Reads the ready connections authenticated as one account in the producer's organization,
-   * through the private index joined at handshake. Sockets of another account are dropped.
+   * through the private account index joined at handshake. Sockets of another account are dropped.
    */
   public async readAccount(
     organizationId: string,
     userId: string,
   ): Promise<readonly ConnectionRecipient[]> {
-    const recipients = await this.readWithin(organizationId, `account:${organizationId}:${userId}`);
+    const recipients = await this.readWithin(organizationId, `account:${userId}`);
+    return recipients.filter(({ session }) => session.userId === userId);
+  }
+
+  /**
+   * Reads the ready connections authenticated as one account in every organization, through the
+   * same private account index without its organization filter. The account is the one the
+   * redeemed ticket established at handshake; sockets of another account are dropped.
+   */
+  public async readAccountEverywhere(userId: string): Promise<readonly ConnectionRecipient[]> {
+    const recipients = await this.transport.read(`account:${userId}`);
     return recipients.filter(({ session }) => session.userId === userId);
   }
 
@@ -56,6 +66,14 @@ export class ConnectionRecipients {
   ): Promise<boolean> {
     signal?.throwIfAborted();
     return this.access.subject(recipient.session, subject, signal);
+  }
+
+  /** Streams the organization room's ready connections in bounded batches across replicas. */
+  public scanOrganization(
+    organizationId: string,
+    signal: AbortSignal,
+  ): AsyncIterable<readonly ConnectionRecipient[]> {
+    return this.scanWithin(organizationId, `org:${organizationId}`, signal);
   }
 
   /** Finds candidate recipients subscribed to a list in the organization. */

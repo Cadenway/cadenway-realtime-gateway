@@ -88,9 +88,50 @@ describe('ConnectionRecipients', () => {
     await expect(connections.readAccount(organization, selected.session.userId)).resolves.toEqual([
       selected,
     ]);
-    expect(transport.read).toHaveBeenCalledExactlyOnceWith(
-      `account:${organization}:${selected.session.userId}`,
-    );
+    expect(transport.read).toHaveBeenCalledExactlyOnceWith(`account:${selected.session.userId}`);
+  });
+
+  it('finds the named account in every organization through the same account index', async () => {
+    const { connections, transport } = fixture();
+    const selected = recipient();
+    const elsewhere = {
+      ...selected,
+      socketId: 'other-org',
+      session: { ...selected.session, organizationId: otherOrganization, memberId: 'member-b' },
+    };
+    transport.read.mockResolvedValue([
+      selected,
+      elsewhere,
+      { ...selected, socketId: 'other-account', session: { ...selected.session, userId: 'other' } },
+    ]);
+
+    await expect(connections.readAccountEverywhere(selected.session.userId)).resolves.toEqual([
+      selected,
+      elsewhere,
+    ]);
+    expect(transport.read).toHaveBeenCalledExactlyOnceWith(`account:${selected.session.userId}`);
+  });
+
+  it('streams only tenant recipients of the organization room', async () => {
+    const { connections, transport } = fixture();
+    const selected = recipient();
+    const signal = new AbortController().signal;
+    transport.scan.mockImplementation(async function* () {
+      await Promise.resolve();
+      yield [
+        selected,
+        {
+          ...selected,
+          socketId: 'other',
+          session: { ...selected.session, organizationId: otherOrganization },
+        },
+      ];
+    });
+
+    const pages = [];
+    for await (const page of connections.scanOrganization(organization, signal)) pages.push(page);
+    expect(pages).toEqual([[selected]]);
+    expect(transport.scan).toHaveBeenCalledExactlyOnceWith(`org:${organization}`, signal);
   });
 
   it('checks subject visibility using the recipient session', async () => {

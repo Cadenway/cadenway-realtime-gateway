@@ -161,10 +161,14 @@ export class RealtimeGateway
       client.data.realtimeSession = session;
       this.armLeaseCheck(client, connection);
       if (!isConnected(client)) return;
+      // `account:<userId>` indexes the account's connections across organizations. The
+      // organization-scoped name stays joined so replicas of the previous build, which read only
+      // that name, still find this socket during a rolling deployment.
       await client.join([
         `org:${session.organizationId}`,
         `member:${session.memberId}`,
         `session:${session.sessionId}`,
+        `account:${session.userId}`,
         `account:${session.organizationId}:${session.userId}`,
       ]);
       if (!(await this.checkConnection.isCurrent(client.id, session)) || !isConnected(client)) {

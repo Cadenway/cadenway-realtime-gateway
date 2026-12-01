@@ -22,7 +22,10 @@ function internalRoutes(service: string, operationIds: string[]) {
 
 export default defineConfig({
   'identity-service': internalRoutes('identity-service', ['redeemRealtimeTicketInternal']),
-  'organization-service': internalRoutes('organization-service', ['getSearchMembershipInternal']),
+  'organization-service': internalRoutes('organization-service', [
+    'getSearchMembershipInternal',
+    'listAccountMembershipsInternal',
+  ]),
   'task-service': internalRoutes('task-service', [
     'checkListAccessInternal',
     'checkTaskAccessInternal',

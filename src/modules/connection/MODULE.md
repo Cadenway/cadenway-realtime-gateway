@@ -53,21 +53,28 @@ slot, and leaving frees one. An authorized request for a new selection at capaci
   heartbeats and status changes. A page refused by Redis authority or followed by a failed lease
   recheck closes the socket.
 - The gateway maintains private session and task-key indexes for control operations
-  and recipient lookup across instances. The private `account:<organizationId>:<userId>` index,
-  joined at handshake, finds the connections a personal notice names by account. The task-key index is written only after a stable Task UUID
+  and recipient lookup across instances. The private `account:<userId>` index, joined at
+  handshake with the account of the redeemed ticket, finds the connections a personal notice
+  names by account: inbox and reminder notices filter it to the fact's organization, status
+  message notices read it in every organization. Socket.IO removes the entry on disconnect, and
+  every session or membership invalidation disconnects the affected sockets. Each socket also joins
+  `account:<organizationId>:<userId>`, read only by replicas of the previous build during a rolling
+  deployment. The task-key index is written only after a stable Task UUID
   has been authorized. Redis verifies the exact lease, epoch and room while publishing a short-lived
   handoff to its owning replica. Only that replica rechecks the lease and emits to its own socket.
   For tracked redeliveries it records the socket after emission, with a 24-hour retention; a failed
   recording is ignored and may cause a duplicate on a later redelivery.
-- Task notices use a private Socket.IO server event to read at most 32 ready recipients per
-  replica at a time after `REALTIME_PAGED_RECIPIENTS_ENABLED=true`. The coordinator advances a shared cursor only past the socket IDs covered
+- Task, list and organization-room notices use a private Socket.IO server event to read at most
+  32 ready recipients per replica at a time after `REALTIME_PAGED_RECIPIENTS_ENABLED=true`. The coordinator advances a shared cursor only past the socket IDs covered
   by every reply. An unavailable or incompatible replica leaves the broker delivery for retry.
   Each page still checks Task access and fences before publishing. Control-path invalidations
   advance their authoritative fences independently of notice delivery.
 - The default discovery mode stays compatible with older replicas. Every new replica registers
   the page handler in either mode. Roll out page support everywhere, then enable paged discovery.
   Disable paged discovery on every replica before rolling back to a build without page support.
-  Once enabled, an incomplete page fails the attempt even during version skew.
+  Once enabled, an incomplete page fails the attempt even during version skew. A replica of
+  an earlier build answers no page for an `org:<organizationId>` index, so organization-room
+  notices are retried until every replica runs a build that pages organization rooms.
 - Each replica admits up to 128 concurrent owner handoffs. At capacity it drops incoming handoffs
   without queueing and increments the OpenTelemetry counter
   `cadenway.realtime.relay.handoff.dropped` with no metric attributes. It exports this counter

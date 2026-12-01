@@ -27,6 +27,24 @@ export interface SearchMembership {
   version: number;
 }
 
+export type AccountMembershipPageItemsItem = {
+  organizationId: string;
+  /** The membership of the account in that organization. */
+  memberId: string;
+};
+
+/**
+ * Cursor of the next page; `null` on the last page.
+ * @nullable
+ */
+export type NextCursor = string | null;
+
+export interface AccountMembershipPage {
+  /** @maxItems 100 */
+  items: AccountMembershipPageItemsItem[];
+  nextCursor: NextCursor | null;
+}
+
 /**
  * Members specific to the code, for example the fields that failed validation.
  */
@@ -79,6 +97,51 @@ export type SearchMembershipNotFoundResponse = Problem;
  * No partial page or membership proof is returned.
  */
 export type SearchAuthorityUnavailableResponse = Problem;
+
+/**
+ * `request.invalid`: the request does not match the schema; one `details.issues` entry per issue.
+ */
+export type BadRequestResponse = Problem;
+
+/**
+ * The internal token is missing (`auth.token-missing`) or refused (`auth.token-invalid`, with
+ * `details.reason`). The gateway's client reports it as `503 upstream.unauthorized`.
+ */
+export type InternalTokenRefusedResponse = Problem;
+
+/**
+ * The internal token is valid but the route does not accept its issuer
+ * (`auth.issuer-not-allowed`) or its actor (`auth.actor-not-allowed`), or the route requires
+ * an organization the token does not carry (`auth.organization-required`).
+ */
+export type InternalAccessRefusedResponse = Problem;
+
+/**
+ * `organization.unavailable` when Organization cannot read the memberships of the account.
+ * No partial page is returned; realtime-gateway leaves the fact for broker redelivery.
+ */
+export type AccountMembershipsUnavailableResponse = Problem;
+
+/**
+ * Opaque cursor taken from the `nextCursor` of the previous page.
+ */
+export type CursorParameter = string;
+
+/**
+ * Page size.
+ */
+export type LimitParameter = number;
+
+export type ListAccountMembershipsInternalParams = {
+  /** Opaque cursor taken from the `nextCursor` of the previous page. */
+  cursor?: CursorParameter;
+  /**
+   * Page size.
+   * @minimum 1
+   * @maximum 100
+   */
+  limit?: LimitParameter;
+};
 
 export type HTTPStatusCode1xx = 100 | 101 | 102 | 103;
 export type HTTPStatusCode2xx = 200 | 201 | 202 | 203 | 204 | 205 | 206 | 207;
@@ -136,7 +199,59 @@ const getSearchMembershipInternal = async ( options?: RequestInit): Promise<getS
 
 
 
-return { getSearchMembershipInternal, getGetSearchMembershipInternalUrl };
+const getListAccountMembershipsInternalUrl = (userId: string,
+    params?: ListAccountMembershipsInternalParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/internal/v1/users/${userId}/memberships?${stringifiedParams}` : `/internal/v1/users/${userId}/memberships`
+}
+
+/**
+ * Returns the active memberships of one account across organizations: for each, the
+ * organization and the membership ID of the account there, in ascending organization ID
+ * order, read in one snapshot per page. A removed membership is not listed; an unknown
+ * account lists nothing. realtime-gateway calls it when identity-service reports that the
+ * status message of the account changed (`user.status-message-changed.v1`), to send
+ * `member.status-message-changed.v1` to the room of each organization, naming only the
+ * membership of that organization (`asyncapi/realtime-gateway.yaml`). It never sends the
+ * list itself, nor any entry outside the room of its organization.
+ *
+ * Internal token: issuer `realtime-gateway` only, actor
+ * `{ type: 'system', id: 'realtime-gateway' }`, no organization, role or scopes. Every
+ * response carries `Cache-Control: private, no-store`. Emits no event.
+ * @summary List the active memberships of an account
+ */
+const listAccountMembershipsInternal = async (userId: string,
+    params?: ListAccountMembershipsInternalParams, options?: RequestInit): Promise<listAccountMembershipsInternalResponse> => {
+
+  const res = await fetchFn(getListAccountMembershipsInternalUrl(userId,params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: listAccountMembershipsInternalResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as listAccountMembershipsInternalResponse
+}
+
+
+
+return { getSearchMembershipInternal, getGetSearchMembershipInternalUrl, listAccountMembershipsInternal, getListAccountMembershipsInternalUrl };
 };
 
 export type getSearchMembershipInternalResponse200 = {
@@ -177,3 +292,38 @@ export type getSearchMembershipInternalResponseError = (getSearchMembershipInter
 };
 
 export type getSearchMembershipInternalResponse = (getSearchMembershipInternalResponseSuccess | getSearchMembershipInternalResponseError)
+
+
+export type listAccountMembershipsInternalResponse200 = {
+  data: AccountMembershipPage
+  status: 200
+}
+
+export type listAccountMembershipsInternalResponse400 = {
+  data: BadRequestResponse
+  status: 400
+}
+
+export type listAccountMembershipsInternalResponse401 = {
+  data: InternalTokenRefusedResponse
+  status: 401
+}
+
+export type listAccountMembershipsInternalResponse403 = {
+  data: InternalAccessRefusedResponse
+  status: 403
+}
+
+export type listAccountMembershipsInternalResponse503 = {
+  data: AccountMembershipsUnavailableResponse
+  status: 503
+}
+
+export type listAccountMembershipsInternalResponseSuccess = (listAccountMembershipsInternalResponse200) & {
+  headers: Headers;
+};
+export type listAccountMembershipsInternalResponseError = (listAccountMembershipsInternalResponse400 | listAccountMembershipsInternalResponse401 | listAccountMembershipsInternalResponse403 | listAccountMembershipsInternalResponse503) & {
+  headers: Headers;
+};
+
+export type listAccountMembershipsInternalResponse = (listAccountMembershipsInternalResponseSuccess | listAccountMembershipsInternalResponseError)

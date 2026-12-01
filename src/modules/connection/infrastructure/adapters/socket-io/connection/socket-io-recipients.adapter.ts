@@ -39,7 +39,7 @@ type RecipientPage = z.output<typeof recipientPageSchema>;
 
 const deliveryIndexSchema = z
   .string()
-  .regex(/^(list:[0-9a-f-]{36}|task-key:[0-9a-f-]{36}:[a-z0-9-]{1,100})$/iu);
+  .regex(/^((org|list):[0-9a-f-]{36}|task-key:[0-9a-f-]{36}:[a-z0-9-]{1,100})$/iu);
 const recipientCursorSchema = z.string().max(128);
 
 const socketRoom = z.custom<RealtimeRoom>(
