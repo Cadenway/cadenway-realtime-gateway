@@ -267,6 +267,48 @@ describe('ConnectionRecipients', () => {
     );
   });
 
+  it('fences a membership role without closing, and closes only invalidated sockets of that tenant', async () => {
+    const { connections, registry, transport } = fixture();
+    const stale = recipient();
+    const current = { ...stale, socketId: 'current' };
+    const elsewhere = {
+      ...stale,
+      socketId: 'elsewhere',
+      session: { ...stale.session, organizationId: otherOrganization },
+    };
+    const { memberId } = stale.session;
+
+    await connections.fenceMemberRole(organization, memberId, 4, 'admin');
+    expect(registry.markMembershipRole).toHaveBeenCalledExactlyOnceWith(
+      organization,
+      memberId,
+      4,
+      'admin',
+    );
+    expect(transport.read).not.toHaveBeenCalled();
+
+    transport.read.mockResolvedValue([stale, current, elsewhere]);
+    registry.readFence.mockResolvedValueOnce(null);
+    await connections.closeInvalidatedMember(organization, memberId);
+    expect(transport.read).toHaveBeenCalledExactlyOnceWith(`member:${memberId}`, true);
+    expect(transport.disconnect).toHaveBeenCalledExactlyOnceWith(stale);
+    expect(registry.markMembershipRole).toHaveBeenCalledOnce();
+  });
+
+  it('changes a member role by fencing before reading its sockets', async () => {
+    const { connections, registry, transport } = fixture();
+    const stale = recipient();
+    transport.read.mockResolvedValue([stale]);
+    registry.readFence.mockResolvedValueOnce(null);
+
+    await connections.changeMemberRole(organization, stale.session.memberId, 3, 'guest');
+
+    expect(transport.disconnect).toHaveBeenCalledExactlyOnceWith(stale);
+    expect(registry.markMembershipRole.mock.invocationCallOrder[0]).toBeLessThan(
+      transport.read.mock.invocationCallOrder[0] ?? 0,
+    );
+  });
+
   it('passes the producer fact to the durable organization marker', async () => {
     const { connections, registry, transport } = fixture();
     const eventId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b37';

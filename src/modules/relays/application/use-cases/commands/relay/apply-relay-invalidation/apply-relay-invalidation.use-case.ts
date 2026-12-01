@@ -30,6 +30,9 @@ export class ApplyRelayInvalidation {
           input.role,
         );
         break;
+      case 'member-roles':
+        await this.changeMemberRoles(input, signal);
+        break;
       case 'task-room':
         await this.connections.invalidateTaskRoom(
           input.organizationId,
@@ -48,6 +51,30 @@ export class ApplyRelayInvalidation {
         break;
     }
     signal.throwIfAborted();
+  }
+
+  /**
+   * Records every role fence before closing any socket, so a slow or failed cleanup never leaves a
+   * later membership with its former authority. Each cleanup is then attempted; the first failure
+   * is rethrown for redelivery, which finds the fences already applied.
+   */
+  private async changeMemberRoles(
+    input: Extract<RelayInvalidation, { kind: 'member-roles' }>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    for (const { memberId, version, role } of input.memberships) {
+      signal.throwIfAborted();
+      await this.connections.fenceMemberRole(input.organizationId, memberId, version, role);
+    }
+    let failure: { readonly reason: unknown } | undefined;
+    for (const { memberId } of input.memberships) {
+      try {
+        await this.connections.closeInvalidatedMember(input.organizationId, memberId);
+      } catch (reason: unknown) {
+        failure ??= { reason };
+      }
+    }
+    if (failure !== undefined) throw failure.reason;
   }
   // #endregion
 }

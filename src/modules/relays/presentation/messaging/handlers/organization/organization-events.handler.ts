@@ -21,6 +21,15 @@ type TransferredMembership =
   | OrganizationOwnershipTransferredV1['newOwner']
   | OrganizationOwnershipTransferredV1['previousOwner'];
 
+/** Projects one membership of the transfer as a role change of its own version. */
+function roleChange(membership: TransferredMembership) {
+  return {
+    memberId: membership.memberId.toLowerCase(),
+    version: membership.membershipVersion,
+    role: membership.role,
+  } as const;
+}
+
 /**
  * Subscribes to the Organization facts that change the role of memberships outside
  * `member.role-changed.v1`. The payload is read with the installed organization-service validator,
@@ -38,11 +47,12 @@ export class OrganizationEventsHandler implements OnApplicationBootstrap {
 
   // #region Methods
   /**
-   * Applies each of the two membership changes of a transfer exactly as a `member.role-changed.v1`
-   * of its `membershipVersion`: the Redis marker keeps the greatest version, so a redelivery or a
-   * version already passed by a later role change or removal changes nothing, and only sockets that
-   * no longer match the current role are closed. A failed fence leaves the fact for redelivery; the
-   * membership already applied is then a no-op.
+   * Applies the two membership changes of a transfer as `member.role-changed.v1` facts of their
+   * `membershipVersion`, fencing both before closing any socket: the demotion of the previous
+   * owner first, then the promotion of the new owner. The Redis marker keeps the greatest version,
+   * so a redelivery or a version already passed by a later role change or removal changes nothing,
+   * and only sockets that no longer match the current role are closed. A failed fence or cleanup
+   * leaves the fact for redelivery, which finds the recorded fences in place.
    */
   public async onApplicationBootstrap(): Promise<void> {
     if (!this.enabled) return;
@@ -51,32 +61,16 @@ export class OrganizationEventsHandler implements OnApplicationBootstrap {
       redelivery: invalidationRedelivery,
       schemas: eventSchemas,
       event: ORGANIZATION_OWNERSHIP_TRANSFERRED_V1,
-      handle: async (fact, { signal }) => {
-        const organizationId = fact.organizationId.toLowerCase();
-        for (const membership of [fact.newOwner, fact.previousOwner]) {
-          signal.throwIfAborted();
-          await this.applyRole(organizationId, membership, signal);
-        }
-        signal.throwIfAborted();
-      },
+      handle: (fact, { signal }) =>
+        this.invalidation.execute(
+          {
+            kind: 'member-roles',
+            organizationId: fact.organizationId.toLowerCase(),
+            memberships: [roleChange(fact.previousOwner), roleChange(fact.newOwner)],
+          },
+          signal,
+        ),
     });
-  }
-
-  private applyRole(
-    organizationId: string,
-    membership: TransferredMembership,
-    signal: AbortSignal,
-  ): Promise<void> {
-    return this.invalidation.execute(
-      {
-        kind: 'member-role',
-        organizationId,
-        memberId: membership.memberId.toLowerCase(),
-        version: membership.membershipVersion,
-        role: membership.role,
-      },
-      signal,
-    );
   }
   // #endregion
 }

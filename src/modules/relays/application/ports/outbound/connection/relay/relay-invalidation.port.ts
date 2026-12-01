@@ -18,6 +18,17 @@ export interface RelayInvalidationPort {
     role: 'owner' | 'admin' | 'member' | 'guest',
   ): Promise<void>;
 
+  /** Records the role at its version, refusing older or other-role registrations, without closing. */
+  fenceMemberRole(
+    organizationId: string,
+    memberId: string,
+    version: number,
+    role: 'owner' | 'admin' | 'member' | 'guest',
+  ): Promise<void>;
+
+  /** Closes the membership's sockets that no longer pass the recorded fences; idempotent. */
+  closeInvalidatedMember(organizationId: string, memberId: string): Promise<void>;
+
   /** Atomically fences authorized subscriptions to one changed resource. */
   invalidateScope(
     organizationId: string,

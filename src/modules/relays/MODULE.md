@@ -29,13 +29,17 @@ individual versioned durables in the published realtime contract.
 
 Organization's `organization.ownership-transferred.v1` changes two memberships at once: the new
 owner becomes `owner` and the previous owner becomes `admin`, each with its own
-`membershipVersion`. The handler applies each of them exactly as a `member.role-changed.v1` of that
-version, new owner first: the membership marker in Redis records the role and keeps the greatest
-version, then Connection closes only the membership's sockets in that organization whose
-registration no longer matches. The members reconnect with their new roles; a ticket still carrying
-the old role is refused. A redelivery, a repeated fact, or a version a later role change or removal
-already passed changes no marker and closes nothing. A failure on the second membership leaves the
-fact for redelivery, which finds the first one already applied. No browser notice is sent, as for
+`membershipVersion`. The handler applies each of them as a `member.role-changed.v1` of that version,
+but fences both before closing any socket: first the membership marker in Redis of the previous
+owner (the privilege reduction), then that of the new owner, each recording the role and keeping
+the greatest version. Only then does Connection close, for each membership in the same order, its
+sockets in that organization whose registration no longer matches. A slow or failed cleanup thus
+never leaves the former owner with owner authority: from the fence on, an old registration, room
+join or delivery is refused. Every cleanup is attempted, and the first failure is rethrown for
+redelivery, which finds the fences in place and completes the cleanup. The members reconnect with
+their new roles; a ticket still carrying the old role is refused. A redelivery, a repeated fact,
+or a version a later role change or removal already passed changes no marker and closes nothing.
+`member.role-changed.v1` keeps fencing then closing its single membership. No browser notice is sent, as for
 role changes. The handler reads the fact with the organization-service validator of the installed
 contracts: `asyncapi/realtime-gateway.yaml` of `@cadenway/contracts` 0.51.0 does not list this
 channel yet, and the organization-service contract plans to add it there with this handler.

@@ -19,6 +19,16 @@ export type RelayInvalidation =
       readonly role: 'owner' | 'admin' | 'member' | 'guest';
     }
   | {
+      /** Several role changes of one fact, fenced in the given order before any socket closes. */
+      readonly kind: 'member-roles';
+      readonly organizationId: string;
+      readonly memberships: readonly {
+        readonly memberId: string;
+        readonly version: number;
+        readonly role: 'owner' | 'admin' | 'member' | 'guest';
+      }[];
+    }
+  | {
       readonly kind: 'visibility';
       readonly organizationId: string;
       readonly resource: 'space' | 'list' | 'task';

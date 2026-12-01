@@ -30,6 +30,8 @@ function setup(gitRelaysEnabled = true) {
     switchSession: vi.fn().mockResolvedValue(undefined),
     removeMember: vi.fn().mockResolvedValue(undefined),
     changeMemberRole: vi.fn().mockResolvedValue(undefined),
+    fenceMemberRole: vi.fn().mockResolvedValue(undefined),
+    closeInvalidatedMember: vi.fn().mockResolvedValue(undefined),
     invalidateScope: vi.fn().mockResolvedValue(undefined),
     invalidateTaskRoom: vi.fn().mockResolvedValue(undefined),
   } satisfies RelayInvalidationPort;

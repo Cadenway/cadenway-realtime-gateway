@@ -30,17 +30,31 @@ function setup(enabled = true) {
       return Promise.resolve();
     }),
   } as unknown as EventConsumers;
+  const steps: string[] = [];
   const connections = {
     revokeSession: vi.fn().mockResolvedValue(undefined),
     switchSession: vi.fn().mockResolvedValue(undefined),
     removeMember: vi.fn().mockResolvedValue(undefined),
     changeMemberRole: vi.fn().mockResolvedValue(undefined),
+    fenceMemberRole: vi.fn<RelayInvalidationPort['fenceMemberRole']>(
+      (organizationId, memberId, version, role) => {
+        steps.push(`fence ${organizationId} ${memberId} ${String(version)} ${role}`);
+        return Promise.resolve();
+      },
+    ),
+    closeInvalidatedMember: vi.fn<RelayInvalidationPort['closeInvalidatedMember']>(
+      (organizationId, memberId) => {
+        steps.push(`close ${organizationId} ${memberId}`);
+        return Promise.resolve();
+      },
+    ),
     invalidateScope: vi.fn().mockResolvedValue(undefined),
     invalidateTaskRoom: vi.fn().mockResolvedValue(undefined),
   } satisfies RelayInvalidationPort;
   return {
     subscriptions,
     connections,
+    steps,
     handler: new OrganizationEventsHandler(
       consumers,
       new ApplyRelayInvalidation(connections),
@@ -48,6 +62,10 @@ function setup(enabled = true) {
     ),
   };
 }
+
+const organization = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b2f';
+const newOwner = '019a5f3d-1a2b-7c3d-8e4f-5a6b7c8d9e52';
+const previousOwner = '019a5f3d-1a2b-7c3d-8e4f-5a6b7c8d9e51';
 
 const fact = {
   id: '019A6F60-4E5F-7A6B-8C7D-9E0F1A2B3C70',
@@ -92,34 +110,83 @@ describe('OrganizationEventsHandler', () => {
     expect(subscriptions[0]?.deliverPolicy).toBeUndefined();
   });
 
-  it('applies both memberships as role changes of their own versions in the organization', async () => {
-    const { handler, subscriptions, connections } = setup();
+  it('fences the demotion, then the promotion, before closing any socket', async () => {
+    const { handler, subscriptions, connections, steps } = setup();
     await handler.onApplicationBootstrap();
     await subscriptions[0]?.handle(fact as never, { signal: new AbortController().signal });
-    expect(connections.changeMemberRole.mock.calls).toEqual([
-      ['019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b2f', '019a5f3d-1a2b-7c3d-8e4f-5a6b7c8d9e52', 4, 'owner'],
-      ['019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b2f', '019a5f3d-1a2b-7c3d-8e4f-5a6b7c8d9e51', 2, 'admin'],
+    expect(steps).toEqual([
+      `fence ${organization} ${previousOwner} 2 admin`,
+      `fence ${organization} ${newOwner} 4 owner`,
+      `close ${organization} ${previousOwner}`,
+      `close ${organization} ${newOwner}`,
     ]);
+    expect(connections.changeMemberRole).not.toHaveBeenCalled();
     expect(connections.removeMember).not.toHaveBeenCalled();
   });
 
-  it('leaves the fact for redelivery when the second fence fails, then reapplies both', async () => {
-    const { handler, subscriptions, connections } = setup();
+  it('keeps both fences when the cleanup of the new owner fails, and completes it on redelivery', async () => {
+    const { handler, subscriptions, connections, steps } = setup();
     await handler.onApplicationBootstrap();
-    connections.changeMemberRole
-      .mockResolvedValueOnce(undefined)
-      .mockRejectedValueOnce(new Error('Redis socket registry is unavailable.'));
+    connections.closeInvalidatedMember.mockImplementation((_, memberId: string) => {
+      steps.push(`close ${organization} ${memberId}`);
+      return memberId === newOwner
+        ? Promise.reject(new Error('Cluster socket read timed out.'))
+        : Promise.resolve();
+    });
     const signal = new AbortController().signal;
     await expect(subscriptions[0]?.handle(fact as never, { signal })).rejects.toThrow(
-      'Redis socket registry is unavailable.',
+      'Cluster socket read timed out.',
     );
-    expect(connections.changeMemberRole).toHaveBeenCalledTimes(2);
+    expect(steps).toEqual([
+      `fence ${organization} ${previousOwner} 2 admin`,
+      `fence ${organization} ${newOwner} 4 owner`,
+      `close ${organization} ${previousOwner}`,
+      `close ${organization} ${newOwner}`,
+    ]);
 
+    connections.closeInvalidatedMember.mockImplementation((_, memberId: string) => {
+      steps.push(`close ${organization} ${memberId}`);
+      return Promise.resolve();
+    });
+    steps.length = 0;
     await subscriptions[0]?.handle(fact as never, { signal });
-    const versions: unknown[] = connections.changeMemberRole.mock.calls
-      .slice(2)
-      .map((call: unknown[]) => call[2]);
-    expect(versions).toEqual([4, 2]);
+    // The redelivery repeats the fences, which the marker ignores at the same version.
+    expect(steps).toEqual([
+      `fence ${organization} ${previousOwner} 2 admin`,
+      `fence ${organization} ${newOwner} 4 owner`,
+      `close ${organization} ${previousOwner}`,
+      `close ${organization} ${newOwner}`,
+    ]);
+  });
+
+  it('still cleans up the new owner when the cleanup of the previous owner fails', async () => {
+    const { handler, subscriptions, connections, steps } = setup();
+    await handler.onApplicationBootstrap();
+    connections.closeInvalidatedMember.mockImplementation((_, memberId: string) => {
+      steps.push(`close ${organization} ${memberId}`);
+      return memberId === previousOwner
+        ? Promise.reject(new Error('Cluster socket read timed out.'))
+        : Promise.resolve();
+    });
+    await expect(
+      subscriptions[0]?.handle(fact as never, { signal: new AbortController().signal }),
+    ).rejects.toThrow('Cluster socket read timed out.');
+    expect(steps.slice(2)).toEqual([
+      `close ${organization} ${previousOwner}`,
+      `close ${organization} ${newOwner}`,
+    ]);
+  });
+
+  it('closes no socket when a fence fails', async () => {
+    const { handler, subscriptions, connections } = setup();
+    await handler.onApplicationBootstrap();
+    connections.fenceMemberRole
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('Redis socket registry is unavailable.'));
+    await expect(
+      subscriptions[0]?.handle(fact as never, { signal: new AbortController().signal }),
+    ).rejects.toThrow('Redis socket registry is unavailable.');
+    expect(connections.closeInvalidatedMember).not.toHaveBeenCalled();
   });
 
   it('applies nothing once the delivery is aborted', async () => {
@@ -130,6 +197,7 @@ describe('OrganizationEventsHandler', () => {
     await expect(
       subscriptions[0]?.handle(fact as never, { signal: controller.signal }),
     ).rejects.toThrow();
-    expect(connections.changeMemberRole).not.toHaveBeenCalled();
+    expect(connections.fenceMemberRole).not.toHaveBeenCalled();
+    expect(connections.closeInvalidatedMember).not.toHaveBeenCalled();
   });
 });

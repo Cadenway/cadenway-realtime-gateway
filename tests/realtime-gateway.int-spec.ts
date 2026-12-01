@@ -1775,33 +1775,25 @@ describe('realtime relay across two instances', () => {
     for (const socket of Object.values(sockets)) socket.disconnect();
   }, 60_000);
 
-  it('applies an ownership transfer to both memberships across instances, once and in version order', async () => {
-    const previousOwnerId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d01';
-    const newOwnerId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d02';
-    const colleagueId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d03';
-    const elsewhereSessionId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d04';
-    const ticket = (label: string): string => label.padEnd(43, 'k');
-    // Nine handshakes: a source address of its own keeps the next tests within their budget.
-    const source = '192.0.2.41';
-    const durable = `realtime-gateway__${organizationInvalidationHandlers.ownershipTransferred}`;
-    const manager = await jetstreamManager(admin);
-    const publisher = publisherContext.get(EventPublisher);
-    const member = (userId: string, role: TestSession['role']): TestSession => ({
-      ...session(userId, organizationId),
-      role,
-    });
-    const closed = (socket: Socket): Promise<void> =>
-      new Promise<void>((resolve) =>
-        socket.once('disconnect', () => {
-          resolve();
-        }),
-      );
-    const transfer = (
-      owner: string,
-      previous: string,
-      membershipVersion: number,
-    ): Promise<{ readonly streamSequence: number }> =>
-      publisher.publish(organizationSchemas, ORGANIZATION_OWNERSHIP_TRANSFERRED_V1, {
+  const ownershipTicket = (label: string): string => label.padEnd(43, 'k');
+  const ownershipMember = (userId: string, role: TestSession['role']): TestSession => ({
+    ...session(userId, organizationId),
+    role,
+  });
+  const closed = (socket: Socket): Promise<void> =>
+    new Promise<void>((resolve) =>
+      socket.once('disconnect', () => {
+        resolve();
+      }),
+    );
+  const transfer = (
+    owner: string,
+    previous: string,
+    membershipVersion: number,
+  ): Promise<{ readonly streamSequence: number }> =>
+    publisherContext
+      .get(EventPublisher)
+      .publish(organizationSchemas, ORGANIZATION_OWNERSHIP_TRANSFERRED_V1, {
         organizationId,
         actor: { type: 'user', id: owner },
         version: membershipVersion + 4,
@@ -1821,13 +1813,29 @@ describe('realtime relay across two instances', () => {
           membershipVersion,
         },
       });
-    // The durable acknowledges a fact only after both membership fences are applied.
-    const applied = (streamSequence: number): Promise<boolean> =>
-      waitFor(
-        async () =>
-          (await manager.consumers.info('EVENTS', durable)).ack_floor.stream_seq >= streamSequence,
-        true,
-      );
+  // The durable acknowledges a fact only after both fences and both cleanups succeeded.
+  const transferApplied = async (streamSequence: number): Promise<boolean> => {
+    const manager = await jetstreamManager(admin);
+    const durable = `realtime-gateway__${organizationInvalidationHandlers.ownershipTransferred}`;
+    return waitFor(
+      async () =>
+        (await manager.consumers.info('EVENTS', durable)).ack_floor.stream_seq >= streamSequence,
+      true,
+    );
+  };
+  // Refused by the membership fence after the handshake, not by a closed admission gate.
+  const fenced = 'Socket closed before readiness.';
+
+  it('applies an ownership transfer to both memberships across instances, once and in version order', async () => {
+    const previousOwnerId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d01';
+    const newOwnerId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d02';
+    const colleagueId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d03';
+    const elsewhereSessionId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d04';
+    const ticket = ownershipTicket;
+    const member = ownershipMember;
+    const applied = transferApplied;
+    // Nine handshakes: a source address of its own keeps the next tests within their budget.
+    const source = '192.0.2.41';
 
     upstream.issue(ticket('ownerold'), member(previousOwnerId, 'owner'), true);
     upstream.issue(ticket('ownernew'), member(newOwnerId, 'admin'), true);
@@ -1864,8 +1872,8 @@ describe('realtime relay across two instances', () => {
     // Each member returns only with the role the transfer gave it.
     upstream.issue(ticket('ownerold2'), member(previousOwnerId, 'owner'), true);
     upstream.issue(ticket('ownernew2'), member(newOwnerId, 'admin'), true);
-    await expect(connect(first.url, ticket('ownerold2'), source)).rejects.toThrow();
-    await expect(connect(second.url, ticket('ownernew2'), source)).rejects.toThrow();
+    await expect(connect(first.url, ticket('ownerold2'), source)).rejects.toThrow(fenced);
+    await expect(connect(second.url, ticket('ownernew2'), source)).rejects.toThrow(fenced);
     upstream.issue(ticket('ownerold3'), member(previousOwnerId, 'admin'), true);
     upstream.issue(ticket('ownernew3'), member(newOwnerId, 'owner'), true);
     const [demoted, promoted] = await Promise.all([
@@ -1887,7 +1895,73 @@ describe('realtime relay across two instances', () => {
     expect(colleague.connected).toBe(true);
     expect(elsewhere.connected).toBe(true);
     upstream.issue(ticket('ownerold4'), member(previousOwnerId, 'owner'), true);
-    await expect(connect(second.url, ticket('ownerold4'), source)).rejects.toThrow();
+    await expect(connect(second.url, ticket('ownerold4'), source)).rejects.toThrow(fenced);
+  }, 40_000);
+
+  it('fences the former owner even while the cleanup of the new owner fails, and finishes on redelivery', async () => {
+    const previousOwnerId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d11';
+    const newOwnerId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d12';
+    const source = '192.0.2.42';
+    let failing = true;
+    const spies = [first, second].map(({ app }) => {
+      const recipients = app.get(ConnectionRecipients);
+      const cleanup = recipients.closeInvalidatedMember.bind(recipients);
+      return vi
+        .spyOn(recipients, 'closeInvalidatedMember')
+        .mockImplementation((organization: string, memberId: string) =>
+          failing && memberId === newOwnerId
+            ? Promise.reject(new Error('Cluster socket read timed out.'))
+            : cleanup(organization, memberId),
+        );
+    });
+    const newOwnerCleanups = (): number =>
+      spies.flatMap((spy) => spy.mock.calls).filter(([, memberId]) => memberId === newOwnerId)
+        .length;
+    try {
+      upstream.issue(ownershipTicket('failold'), ownershipMember(previousOwnerId, 'owner'), true);
+      upstream.issue(ownershipTicket('failnew'), ownershipMember(newOwnerId, 'admin'), true);
+      const [previousOwner, newOwner] = await Promise.all([
+        connect(first.url, ownershipTicket('failold'), source),
+        connect(second.url, ownershipTicket('failnew'), source),
+      ]);
+      const previousClosed = closed(previousOwner);
+      const newClosed = closed(newOwner);
+
+      const { streamSequence } = await transfer(newOwnerId, previousOwnerId, 3);
+      await Promise.race([
+        previousClosed,
+        delay(10_000).then(() => {
+          throw new Error('The former owner was not closed.');
+        }),
+      ]);
+      expect(await waitFor(() => Promise.resolve(newOwnerCleanups() > 0), true)).toBe(true);
+      expect(newOwner.connected).toBe(true);
+
+      // Both fences hold although the delivery failed: neither old role can come back.
+      upstream.issue(ownershipTicket('failold2'), ownershipMember(previousOwnerId, 'owner'), true);
+      upstream.issue(ownershipTicket('failnew2'), ownershipMember(newOwnerId, 'admin'), true);
+      await expect(connect(second.url, ownershipTicket('failold2'), source)).rejects.toThrow(
+        fenced,
+      );
+      await expect(connect(first.url, ownershipTicket('failnew2'), source)).rejects.toThrow(fenced);
+
+      failing = false;
+      await Promise.race([
+        newClosed,
+        delay(15_000).then(() => {
+          throw new Error('The redelivery did not close the new owner.');
+        }),
+      ]);
+      expect(await transferApplied(streamSequence)).toBe(true);
+      upstream.issue(ownershipTicket('failold3'), ownershipMember(previousOwnerId, 'admin'), true);
+      upstream.issue(ownershipTicket('failnew3'), ownershipMember(newOwnerId, 'owner'), true);
+      await Promise.all([
+        connect(first.url, ownershipTicket('failold3'), source),
+        connect(second.url, ownershipTicket('failnew3'), source),
+      ]);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
   }, 40_000);
 
   it('answers a presence snapshot of the caller organization only', async () => {

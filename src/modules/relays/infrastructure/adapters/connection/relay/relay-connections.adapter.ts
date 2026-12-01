@@ -226,6 +226,21 @@ export class RelayConnectionsAdapter
     return this.connections.changeMemberRole(organizationId, memberId, version, role);
   }
 
+  /** Records the role fence only; the caller closes sockets after every fence is in place. */
+  public fenceMemberRole(
+    organizationId: string,
+    memberId: string,
+    version: number,
+    role: 'owner' | 'admin' | 'member' | 'guest',
+  ): Promise<void> {
+    return this.connections.fenceMemberRole(organizationId, memberId, version, role);
+  }
+
+  /** Closes only the membership's sockets that the recorded fences invalidate. */
+  public closeInvalidatedMember(organizationId: string, memberId: string): Promise<void> {
+    return this.connections.closeInvalidatedMember(organizationId, memberId);
+  }
+
   /** Applies only the fence of the affected list, space or task. */
   public invalidateScope(
     organizationId: string,
