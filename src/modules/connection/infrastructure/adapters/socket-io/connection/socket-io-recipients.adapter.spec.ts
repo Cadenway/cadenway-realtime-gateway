@@ -9,6 +9,7 @@ import { SocketIoRecipients } from './socket-io-recipients.adapter.js';
 
 const organizationId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b2f';
 const taskRoom = 'task:019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b30';
+const otherRoom = 'task:019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b40';
 
 function session(): RealtimeSession {
   return {
@@ -24,7 +25,10 @@ function session(): RealtimeSession {
 
 function socket(id: string, rooms: readonly string[] = [taskRoom]) {
   // The Engine.IO connection: its transport is busy while it writes, and it drains afterwards.
-  const conn = Object.assign(new EventEmitter(), { transport: { writable: true } });
+  const conn = Object.assign(new EventEmitter(), {
+    transport: Object.assign(new EventEmitter(), { writable: true }),
+    close: vi.fn(),
+  });
   return {
     id,
     connected: true,
@@ -73,16 +77,18 @@ function replica(
   };
 }
 
-function handoff(socketId: string, deadline = Date.now() + 5_000): string {
-  return JSON.stringify({
-    deadline,
-    delivery: {
-      socketId,
-      room: taskRoom,
-      fence: '4',
-      packet: { type: 'task.updated.v1' },
-    },
-  });
+function handoff(
+  socketId: string,
+  deadline = Date.now() + 5_000,
+  packet: unknown = { type: 'task.updated.v1' },
+  room = taskRoom,
+): string {
+  return JSON.stringify({ deadline, delivery: { socketId, room, fence: '4', packet } });
+}
+
+/** Lets pending registry replies and queued handoffs settle. */
+function turn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 describe('owning socket replica', () => {
@@ -196,47 +202,82 @@ describe('owning socket replica', () => {
     expect(other.emit).not.toHaveBeenCalled();
   });
 
-  it('queues a notice in order while the transport still writes the previous one', async () => {
+  it('queues notices while the transport writes and emits them in order once it drains', async () => {
     const target = socket('socket');
     const { receiver } = replica([target]);
-    const second = JSON.stringify({
-      deadline: Date.now() + 5_000,
-      delivery: {
-        socketId: target.id,
-        room: taskRoom,
-        fence: '4',
-        packet: { type: 'git.links-changed.v1' },
-      },
-    });
 
     await receiver.receive(handoff(target.id));
     target.conn.transport.writable = false;
-    await receiver.receive(second);
+    const queued = [
+      receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'git.links-changed.v1' })),
+      receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'comment.created.v1' })),
+    ];
+    await turn();
+    expect(target.emit).toHaveBeenCalledOnce();
+
+    target.conn.transport.writable = true;
+    target.conn.transport.emit('drain');
+    await Promise.all(queued);
 
     expect(target.emit.mock.calls).toEqual([
       ['change', { type: 'task.updated.v1' }],
       ['change', { type: 'git.links-changed.v1' }],
+      ['change', { type: 'comment.created.v1' }],
     ]);
-    expect(target.disconnect).not.toHaveBeenCalled();
+    expect(target.conn.close).not.toHaveBeenCalled();
   });
 
-  it('disconnects a socket whose busy transport falls too far behind, until it drains', async () => {
+  it('authorizes a queued notice again at the drain and drops it after an eviction or a fence move', async () => {
+    const target = socket('socket', [taskRoom, otherRoom]);
+    const { receiver, registry } = replica([target]);
+    target.conn.transport.writable = false;
+    const queued = [
+      receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'evicted' }, otherRoom)),
+      receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'fenced' })),
+      receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'kept' })),
+    ];
+    await turn();
+
+    target.rooms.delete(otherRoom);
+    registry.hasSubscription.mockResolvedValueOnce(false);
+    target.conn.transport.writable = true;
+    target.conn.transport.emit('drain');
+    await Promise.all(queued);
+
+    expect(target.emit.mock.calls).toEqual([['change', { type: 'kept' }]]);
+  });
+
+  it('closes the transport of a socket more than 64 notices behind so its client reconnects', async () => {
     const target = socket('socket');
     const { receiver } = replica([target]);
     target.conn.transport.writable = false;
+    const queued = Array.from({ length: 64 }, () => receiver.receive(handoff(target.id)));
+    await turn();
+    expect(target.conn.close).not.toHaveBeenCalled();
 
-    for (let packet = 0; packet < 64; packet += 1) await receiver.receive(handoff(target.id));
-    expect(target.emit).toHaveBeenCalledTimes(64);
-    expect(target.disconnect).not.toHaveBeenCalled();
-
-    target.conn.emit('drain');
     await receiver.receive(handoff(target.id));
-    expect(target.emit).toHaveBeenCalledTimes(65);
-    expect(target.disconnect).not.toHaveBeenCalled();
+    await Promise.all(queued);
 
-    for (let packet = 0; packet < 64; packet += 1) await receiver.receive(handoff(target.id));
-    expect(target.emit).toHaveBeenCalledTimes(128);
-    expect(target.disconnect).toHaveBeenCalledExactlyOnceWith(true);
+    expect(target.conn.close).toHaveBeenCalledExactlyOnceWith(true);
+    expect(target.disconnect).not.toHaveBeenCalled();
+    target.conn.transport.writable = true;
+    target.conn.transport.emit('drain');
+    await turn();
+    expect(target.emit).not.toHaveBeenCalled();
+  });
+
+  it('settles queued notices as not emitted when the connection closes', async () => {
+    const target = socket('socket');
+    const { receiver, registry } = replica([target]);
+    target.conn.transport.writable = false;
+    const queued = receiver.receive(handoff(target.id));
+    await turn();
+
+    target.conn.emit('close');
+    await queued;
+
+    expect(target.emit).not.toHaveBeenCalled();
+    expect(registry.markNoticeDelivered).not.toHaveBeenCalled();
   });
 
   it('drops a handoff revoked after publication and before the owning replica can emit', async () => {

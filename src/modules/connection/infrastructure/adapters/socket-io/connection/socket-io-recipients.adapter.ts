@@ -60,11 +60,48 @@ const handoffSchema = z.strictObject({
 // The wire envelope adds only its computed deadline and nesting above the publisher's lease bound.
 const maximumHandoffWireBytes = 8_256;
 const presenceDeliveryMs = 5_000;
-// Packets a socket may queue while its transport is still writing; beyond, it must resynchronize.
+// Notices a socket may queue while its transport is still writing; beyond, it must resynchronize.
 const maximumQueuedPackets = 64;
+
+/** A notice authorized for one local socket, with what a later recheck needs. */
+interface LocalNotice {
+  // #region Properties
+  /** The session, room and fence it was authorized with, and its handoff deadline. */
+  readonly session: RealtimeSession;
+  readonly room: RealtimeRoom;
+  readonly fence: string;
+  readonly deadline: number;
+  readonly packet: unknown;
+  readonly stillCurrent?: (() => boolean) | undefined;
+  // #endregion
+}
+
+/** A queued notice and the settlement of its emission. */
+interface QueuedNotice extends LocalNotice {
+  // #region Properties
+  /** Resolves the waiting handoff with whether the notice was emitted. */
+  readonly settle: (emitted: boolean) => void;
+  // #endregion
+}
+
+/** The ordered notices one socket waits for, and the listeners that release them. */
+interface SocketBacklog {
+  // #region Properties
+  /** Queued notices in arrival order. */
+  readonly notices: QueuedNotice[];
+  flushing: boolean;
+  disarm: (() => void) | undefined;
+  readonly release: () => void;
+  // #endregion
+}
 
 function isInLocalRoom(socket: Socket, room: RealtimeRoom): boolean {
   return socket.connected && socket.rooms.has(room);
+}
+
+// Read afresh at each step: a write or an await can change it.
+function isWritable(socket: Socket): boolean {
+  return socket.conn.transport.writable;
 }
 
 /** Uses server-owned Socket.IO indexes and the Redis adapter for cross-instance control. */
@@ -82,8 +119,8 @@ export class SocketIoRecipients implements RecipientTransport {
     respond(room.success && after.success ? this.localPage(room.data, after.data) : null);
   };
 
-  /** Packets each local socket queued since its transport last drained. */
-  private readonly queuedWhileBusy = new WeakMap<Socket, number>();
+  /** Notices each local socket waits to receive, in order, while its transport is busy. */
+  private readonly backlogs = new WeakMap<Socket, SocketBacklog>();
   // #endregion
 
   // #region Constructor
@@ -275,43 +312,141 @@ export class SocketIoRecipients implements RecipientTransport {
     packet: unknown,
     stillCurrent?: () => boolean,
   ): Promise<boolean> {
+    const notice: LocalNotice = { session, room, fence, deadline, packet, stillCurrent };
+    if (!(await this.stillAuthorized(socket, notice))) return false;
+    return this.send(socket, notice);
+  }
+
+  /** Repeats the owner checks: local room, the Redis fence of the room, availability and deadline. */
+  private async stillAuthorized(socket: Socket, notice: LocalNotice): Promise<boolean> {
+    const { session, room, fence, deadline, stillCurrent } = notice;
     if (stillCurrent?.() === false || !isInLocalRoom(socket, room)) return false;
     const allowed = await this.registry.hasSubscription(socket.id, session, fence, room);
-    if (
+    return (
       allowed &&
       stillCurrent?.() !== false &&
       this.available() &&
       isInLocalRoom(socket, room) &&
       Date.now() < Math.min(deadline, session.expiresAt)
-    ) {
-      return this.emitQueued(socket, packet);
-    }
-    return false;
+    );
   }
 
   /**
-   * Emits in order even while the transport still writes an earlier packet. A volatile emit is
-   * discarded in that window, which silently lost the second of two notices sent back to back to
-   * one socket. Packets queued while the transport is busy are bounded: a client that falls
-   * further behind is disconnected, so it reconnects and refetches instead of missing a change.
+   * Emits at once while the transport is writable and nothing waits; otherwise queues the notice
+   * under the gateway's control. A volatile emit would discard it while the transport still writes
+   * the previous packet, and a plain emit would leave it in Engine.IO's buffer past a later
+   * revocation. Resolves whether the notice was emitted. A socket that falls more than
+   * `maximumQueuedPackets` behind has its transport closed, so the client reconnects and
+   * refetches instead of missing a change.
    */
-  private emitQueued(socket: Socket, packet: unknown): boolean {
-    if (!socket.conn.transport.writable) {
-      const queued = (this.queuedWhileBusy.get(socket) ?? 0) + 1;
-      if (queued > maximumQueuedPackets) {
-        this.queuedWhileBusy.delete(socket);
-        socket.disconnect(true);
-        return false;
-      }
-      if (queued === 1) {
-        socket.conn.once('drain', () => {
-          this.queuedWhileBusy.delete(socket);
-        });
-      }
-      this.queuedWhileBusy.set(socket, queued);
+  private send(socket: Socket, notice: LocalNotice): Promise<boolean> {
+    const existing = this.backlogs.get(socket);
+    if (existing === undefined && isWritable(socket)) {
+      socket.emit('change', notice.packet);
+      return Promise.resolve(true);
     }
-    socket.emit('change', packet);
-    return true;
+    const backlog = existing ?? this.openBacklog(socket);
+    if (backlog.notices.length >= maximumQueuedPackets) {
+      this.closeBacklog(socket, backlog);
+      socket.conn.close(true);
+      return Promise.resolve(false);
+    }
+    return new Promise<boolean>((settle) => {
+      const expiry = setTimeout(
+        () => {
+          const index = backlog.notices.indexOf(queued);
+          if (index >= 0) backlog.notices.splice(index, 1);
+          settle(false);
+        },
+        Math.max(0, Math.min(notice.deadline, notice.session.expiresAt) - Date.now()),
+      );
+      expiry.unref();
+      const queued: QueuedNotice = {
+        ...notice,
+        settle: (emitted) => {
+          clearTimeout(expiry);
+          settle(emitted);
+        },
+      };
+      backlog.notices.push(queued);
+      this.arm(socket, backlog);
+    });
+  }
+
+  /** Starts a backlog that settles its notices as not emitted when the connection closes. */
+  private openBacklog(socket: Socket): SocketBacklog {
+    const onClose = (): void => {
+      const current = this.backlogs.get(socket);
+      if (current !== undefined) this.closeBacklog(socket, current);
+    };
+    socket.conn.once('close', onClose);
+    const backlog: SocketBacklog = {
+      notices: [],
+      flushing: false,
+      disarm: undefined,
+      release: () => socket.conn.off('close', onClose),
+    };
+    this.backlogs.set(socket, backlog);
+    return backlog;
+  }
+
+  /** Waits for the transport to finish its write, or for a new transport after an upgrade. */
+  private arm(socket: Socket, backlog: SocketBacklog): void {
+    if (backlog.flushing || backlog.disarm !== undefined) return;
+    if (isWritable(socket)) {
+      void this.flush(socket, backlog);
+      return;
+    }
+    const transport = socket.conn.transport;
+    const wake = (): void => {
+      backlog.disarm?.();
+      void this.flush(socket, backlog);
+    };
+    transport.on('drain', wake);
+    socket.conn.on('upgrade', wake);
+    backlog.disarm = () => {
+      transport.off('drain', wake);
+      socket.conn.off('upgrade', wake);
+      backlog.disarm = undefined;
+    };
+  }
+
+  /** Emits queued notices in order, one per transport write, after authorizing each again. */
+  private async flush(socket: Socket, backlog: SocketBacklog): Promise<void> {
+    if (backlog.flushing) return;
+    backlog.flushing = true;
+    let waiting = false;
+    try {
+      while (this.backlogs.get(socket) === backlog && backlog.notices.length > 0) {
+        const head = backlog.notices[0];
+        if (head === undefined || !isWritable(socket)) {
+          waiting = true;
+          break;
+        }
+        const authorized = await this.stillAuthorized(socket, head).catch(() => false);
+        if (backlog.notices[0] !== head) continue;
+        if (authorized && !isWritable(socket)) {
+          waiting = true;
+          break;
+        }
+        backlog.notices.shift();
+        if (authorized) socket.emit('change', head.packet);
+        head.settle(authorized);
+      }
+    } finally {
+      backlog.flushing = false;
+    }
+    if (this.backlogs.get(socket) !== backlog) return;
+    if (waiting) this.arm(socket, backlog);
+    else if (backlog.notices.length === 0) this.closeBacklog(socket, backlog);
+  }
+
+  /** Forgets the backlog and settles what it still holds as not emitted. */
+  private closeBacklog(socket: Socket, backlog: SocketBacklog): void {
+    if (this.backlogs.get(socket) === backlog) this.backlogs.delete(socket);
+    backlog.disarm?.();
+    backlog.release();
+    for (const notice of backlog.notices.splice(0)) notice.settle(false);
   }
 
   private readySession(socket: Socket): RealtimeSession | null {

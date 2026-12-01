@@ -2010,6 +2010,98 @@ describe('realtime relay across two instances', () => {
     }
   }, 40_000);
 
+  it('closes the transport of a socket that falls too far behind, and its client reconnects', async () => {
+    const userId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d21';
+    const tickets = ['flood1', 'flood2', 'flood3'].map((label) => label.padEnd(43, 'k'));
+    for (const ticket of tickets) upstream.issue(ticket, session(userId, organizationId), true);
+    let nextTicket = 0;
+    const client = io(first.url, {
+      autoConnect: false,
+      transports: ['websocket'],
+      forceNew: true,
+      reconnectionDelay: 100,
+      reconnectionDelayMax: 200,
+      // A browser asks for a fresh single-use ticket on each reconnection.
+      auth: (provide) => {
+        provide({ token: tickets[nextTicket++] });
+      },
+      extraHeaders: { Origin: ALLOWED_ORIGIN, 'X-Forwarded-For': '192.0.2.43' },
+    });
+    sockets.push(client);
+    const flood: unknown[] = [];
+    client.on('change', (packet: { type?: string }) => {
+      if (packet.type === 'test.flood') flood.push(packet);
+    });
+    const hello = (): Promise<string> =>
+      new Promise((resolve) =>
+        client.once('hello', () => {
+          resolve(client.id ?? '');
+        }),
+      );
+    const firstHello = hello();
+    client.connect();
+    const firstId = await firstHello;
+    expect(await join(client)).toEqual({ ok: true });
+
+    const connections = first.app.get(ConnectionRecipients);
+    const owner = first.app.get(RealtimeGateway).server?.sockets.sockets.get(firstId);
+    if (owner === undefined) throw new Error('The socket is not on the first instance.');
+    // Hold the transport busy, as a client that stops reading would.
+    Object.defineProperty(owner.conn.transport, 'writable', {
+      configurable: true,
+      get: () => false,
+      set: () => undefined,
+    });
+    const recipient = (await connections.readTask(organizationId, taskKey)).find(
+      ({ socketId }) => socketId === firstId,
+    );
+    if (recipient === undefined) throw new Error('The socket is not a task subscriber.');
+    const fence = await connections.fence(recipient);
+    if (fence === null) throw new Error('The socket has no fence.');
+    const closed = new Promise<string>((resolve) =>
+      client.once('disconnect', (reason) => {
+        resolve(reason);
+      }),
+    );
+    const reconnected = hello();
+
+    await Promise.all(
+      Array.from({ length: 65 }, (_, index) =>
+        connections.deliver(recipient, `task:${taskId}`, fence, {
+          type: 'test.flood',
+          index,
+        }),
+      ),
+    );
+
+    expect(await closed).toBe('transport close');
+    const secondId = await Promise.race([
+      reconnected,
+      delay(10_000).then(() => {
+        throw new Error('The client did not reconnect.');
+      }),
+    ]);
+    expect(secondId).not.toBe(firstId);
+    expect(flood).toEqual([]);
+
+    // Resynchronization: the reconnected client joins again and receives the next notice.
+    expect(await join(client)).toEqual({ ok: true });
+    const current = (await connections.readTask(organizationId, taskKey)).find(
+      ({ socketId }) => socketId === secondId,
+    );
+    if (current === undefined) throw new Error('The reconnected socket is not a subscriber.');
+    const currentFence = await connections.fence(current);
+    if (currentFence === null) throw new Error('The reconnected socket has no fence.');
+    expect(
+      await connections.deliver(current, `task:${taskId}`, currentFence, {
+        type: 'test.flood',
+        index: 65,
+      }),
+    ).toBe(true);
+    expect(await waitFor(() => Promise.resolve(flood.length), 1)).toBe(1);
+    client.disconnect();
+  }, 30_000);
+
   it('answers a presence snapshot of the caller organization only', async () => {
     const watcherId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b61';
     const awayId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b62';
