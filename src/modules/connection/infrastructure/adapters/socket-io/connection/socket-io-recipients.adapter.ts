@@ -402,10 +402,11 @@ export class SocketIoRecipients implements RecipientTransport {
       backlog.disarm?.();
       void this.flush(socket, backlog);
     };
-    transport.on('drain', wake);
+    // Engine.IO transports emit `ready` once writable again; `drain` comes before that flag is set.
+    transport.on('ready', wake);
     socket.conn.on('upgrade', wake);
     backlog.disarm = () => {
-      transport.off('drain', wake);
+      transport.off('ready', wake);
       socket.conn.off('upgrade', wake);
       backlog.disarm = undefined;
     };

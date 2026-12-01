@@ -215,8 +215,12 @@ describe('owning socket replica', () => {
     await turn();
     expect(target.emit).toHaveBeenCalledOnce();
 
-    target.conn.transport.writable = true;
+    // As in Engine.IO: `drain` while still not writable, then `ready` once writable.
     target.conn.transport.emit('drain');
+    await turn();
+    expect(target.emit).toHaveBeenCalledOnce();
+    target.conn.transport.writable = true;
+    target.conn.transport.emit('ready');
     await Promise.all(queued);
 
     expect(target.emit.mock.calls).toEqual([
@@ -241,7 +245,7 @@ describe('owning socket replica', () => {
     target.rooms.delete(otherRoom);
     registry.hasSubscription.mockResolvedValueOnce(false);
     target.conn.transport.writable = true;
-    target.conn.transport.emit('drain');
+    target.conn.transport.emit('ready');
     await Promise.all(queued);
 
     expect(target.emit.mock.calls).toEqual([['change', { type: 'kept' }]]);
@@ -261,7 +265,7 @@ describe('owning socket replica', () => {
     expect(target.conn.close).toHaveBeenCalledExactlyOnceWith(true);
     expect(target.disconnect).not.toHaveBeenCalled();
     target.conn.transport.writable = true;
-    target.conn.transport.emit('drain');
+    target.conn.transport.emit('ready');
     await turn();
     expect(target.emit).not.toHaveBeenCalled();
   });
