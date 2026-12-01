@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { loadConfig } from '@cadenway/nest-common';
-import { EventPublisher, MessagingModule } from '@cadenway/nest-messaging';
+import { EventConsumers, EventPublisher, MessagingModule } from '@cadenway/nest-messaging';
 import {
   COMMENT_CREATED_V1,
   eventSchemas,
@@ -24,6 +24,10 @@ import {
   REMINDER_DUE_V1,
   eventSchemas as notificationSchemas,
 } from '@cadenway/contracts/events/notification-service';
+import {
+  ORGANIZATION_OWNERSHIP_TRANSFERRED_V1,
+  eventSchemas as organizationSchemas,
+} from '@cadenway/contracts/events/organization-service';
 import type { INestApplicationContext } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
@@ -47,6 +51,7 @@ import { appConfigSchema, type AppConfig } from '../src/config/app-config.js';
 import { createRealtimeApplication } from '../src/realtime-application.js';
 import { ConnectionRecipients } from '../src/modules/connection/public/connection/connection-recipients.js';
 import { RealtimeGateway } from '../src/modules/connection/presentation/websocket/gateways/realtime/realtime.gateway.js';
+import { organizationInvalidationHandlers } from '../src/modules/relays/presentation/messaging/handlers/organization/organization-events.handler.js';
 import { relayInvalidationHandlers } from '../src/modules/relays/presentation/messaging/handlers/relay/relay-events.handler.js';
 import {
   RealtimeUpstreams,
@@ -238,9 +243,14 @@ async function startBroker(
  *
  * @param {string} servers - Address of the broker.
  * @param {string} adminPassword - Password of `admin`.
+ * @param {readonly string[]} gatingHandlers - Exactly the durables that gate admission in the run.
  * @returns {Promise<void>} Resolves once the streams exist and the connection is closed.
  */
-async function createStreams(servers: string, adminPassword: string): Promise<void> {
+async function createStreams(
+  servers: string,
+  adminPassword: string,
+  gatingHandlers: readonly string[] = Object.values(relayInvalidationHandlers),
+): Promise<void> {
   const context: INestApplicationContext = await NestFactory.createApplicationContext(
     MessagingModule.forRoot({
       service: 'stream-setup',
@@ -255,7 +265,7 @@ async function createStreams(servers: string, adminPassword: string): Promise<vo
   const nc = await connectNats({ servers, user: 'admin', pass: adminPassword });
   try {
     const manager = await jetstreamManager(nc);
-    const subjects = Object.values(relayInvalidationHandlers).flatMap((handler) =>
+    const subjects = gatingHandlers.flatMap((handler) =>
       ['MAX_DELIVERIES', 'MSG_TERMINATED'].map(
         (kind) => `$JS.EVENT.ADVISORY.CONSUMER.${kind}.EVENTS.realtime-gateway__${handler}`,
       ),
@@ -544,6 +554,28 @@ describe('realtime gateway start-up', () => {
     });
   });
 
+  it('keeps admission closed on a replica whose gating durable the latch does not cover', async () => {
+    // This broker's latch predates the ownership transfer durable: a replica that enables it
+    // must not admit, while the replica without it keeps admitting.
+    vi.stubEnv('REALTIME_OWNERSHIP_TRANSFERS_ENABLED', 'true');
+    const extra = await startApplication(loadConfig(appConfigSchema), []).finally(() => {
+      vi.stubEnv('REALTIME_OWNERSHIP_TRANSFERS_ENABLED', 'false');
+    });
+    try {
+      await delay(5_000);
+      const response = await request(extra.app.getHttpServer()).get('/health/ready');
+      expect(response.status).toBe(503);
+      expect(response.body).toMatchObject({
+        details: { 'realtime-admission': { status: 'down' } },
+      });
+      const refused = await handshake(extra.url, ALLOWED_ORIGIN);
+      expect(refused.connected).toBe(false);
+      expect((await request(server).get('/health/ready')).status).toBe(200);
+    } finally {
+      await extra.app.close();
+    }
+  }, 30_000);
+
   it('connects to NATS as its own user and receives its replies under its own inbox prefix', async () => {
     const gateway: BrokerConnection | undefined = (await brokerConnections()).find(
       (connection: BrokerConnection) => connection.name === 'realtime-gateway',
@@ -828,14 +860,21 @@ describe('realtime relay across two instances', () => {
     };
   }
 
-  async function connect(url: string, token: string): Promise<Socket> {
+  /**
+   * Opens a ready socket. `source` is the client address the single trusted proxy hop reports: a
+   * test with many handshakes uses its own, outside the per-source budget the others share.
+   */
+  async function connect(url: string, token: string, source?: string): Promise<Socket> {
     const socket = io(url, {
       autoConnect: false,
       transports: ['websocket'],
       reconnection: false,
       forceNew: true,
       auth: { token },
-      extraHeaders: { Origin: ALLOWED_ORIGIN },
+      extraHeaders:
+        source === undefined
+          ? { Origin: ALLOWED_ORIGIN }
+          : { Origin: ALLOWED_ORIGIN, 'X-Forwarded-For': source },
     });
     sockets.push(socket);
     const ready = new Promise<void>((resolve, reject) => {
@@ -874,7 +913,10 @@ describe('realtime relay across two instances', () => {
     nats = await startBroker(adminPassword, gatewayPassword);
     cleanup.push(() => nats.stop());
     const natsUrl = `nats://${nats.getHost()}:${String(nats.getMappedPort(4222))}`;
-    await createStreams(natsUrl, adminPassword);
+    await createStreams(natsUrl, adminPassword, [
+      ...Object.values(relayInvalidationHandlers),
+      ...Object.values(organizationInvalidationHandlers),
+    ]);
     const env = testEnvironment(redis.getConnectionUrl(), natsUrl, gatewayPassword);
     upstream = await RealtimeUpstreams.start(env.INTERNAL_TOKEN_PRIVATE_JWK ?? '');
     cleanup.push(() => upstream.close());
@@ -884,6 +926,7 @@ describe('realtime relay across two instances', () => {
     env.REALTIME_GIT_RELAYS_ENABLED = 'true';
     env.REALTIME_PERSONAL_NOTICES_ENABLED = 'true';
     env.REALTIME_STATUS_MESSAGE_RELAYS_ENABLED = 'true';
+    env.REALTIME_OWNERSHIP_TRANSFERS_ENABLED = 'true';
     env.REALTIME_PAGED_RECIPIENTS_ENABLED = 'true';
     for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
     config = loadConfig(appConfigSchema);
@@ -902,7 +945,11 @@ describe('realtime relay across two instances', () => {
     cleanup.push(() => publisherContext.close());
     first = await startApplication(config, []);
     cleanup.push(() => first.app.close());
-    second = await startApplication(config, []);
+    // A rolling deploy: the second replica runs without the ownership transfer durable, against the
+    // same latch, which covers the gating durables of both. `ConfigModule` reads the environment.
+    vi.stubEnv('REALTIME_OWNERSHIP_TRANSFERS_ENABLED', 'false');
+    second = await startApplication(loadConfig(appConfigSchema), []);
+    vi.stubEnv('REALTIME_OWNERSHIP_TRANSFERS_ENABLED', 'true');
     cleanup.push(() => second.app.close());
     await waitFor(
       async () => (await request(first.app.getHttpServer() as App).get('/health/ready')).status,
@@ -921,6 +968,26 @@ describe('realtime relay across two instances', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it('admits on a replica with and one without the ownership durable against one superset latch', async () => {
+    const consumers = async (app: NestExpressApplication): Promise<boolean> =>
+      app.get(EventConsumers).areCaughtUp([organizationInvalidationHandlers.ownershipTransferred]);
+    expect(await consumers(first.app)).toBe(true);
+    expect(await consumers(second.app)).toBe(false);
+    for (const { app } of [first, second]) {
+      const response = await request(app.getHttpServer()).get('/health/ready');
+      expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({
+        details: { 'realtime-admission': { status: 'up' } },
+      });
+    }
+    const latch = await (
+      await jetstreamManager(admin)
+    ).streams.info('REALTIME_AUTHORIZATION_ADVISORIES');
+    expect(latch.config.subjects).toContain(
+      `$JS.EVENT.ADVISORY.CONSUMER.MSG_TERMINATED.EVENTS.realtime-gateway__${organizationInvalidationHandlers.ownershipTransferred}`,
+    );
   });
 
   it('delivers a list membership notice across instances only to an authorized list subscriber', async () => {
@@ -1753,6 +1820,287 @@ describe('realtime relay across two instances', () => {
     expect(received.memberOfThird).toEqual([]);
     for (const socket of Object.values(sockets)) socket.disconnect();
   }, 60_000);
+
+  const ownershipTicket = (label: string): string => label.padEnd(43, 'k');
+  const ownershipMember = (userId: string, role: TestSession['role']): TestSession => ({
+    ...session(userId, organizationId),
+    role,
+  });
+  const closed = (socket: Socket): Promise<void> =>
+    new Promise<void>((resolve) =>
+      socket.once('disconnect', () => {
+        resolve();
+      }),
+    );
+  const transfer = (
+    owner: string,
+    previous: string,
+    membershipVersion: number,
+  ): Promise<{ readonly streamSequence: number }> =>
+    publisherContext
+      .get(EventPublisher)
+      .publish(organizationSchemas, ORGANIZATION_OWNERSHIP_TRANSFERRED_V1, {
+        organizationId,
+        actor: { type: 'user', id: owner },
+        version: membershipVersion + 4,
+        transferId: '019a6f60-4e5f-7a6b-8c7d-9e0f1a2b3c51',
+        newOwner: {
+          memberId: owner,
+          userId: owner,
+          role: 'owner',
+          previousRole: 'admin',
+          membershipVersion,
+        },
+        previousOwner: {
+          memberId: previous,
+          userId: previous,
+          role: 'admin',
+          previousRole: 'owner',
+          membershipVersion,
+        },
+      });
+  // The durable acknowledges a fact only after both fences and both cleanups succeeded.
+  const transferApplied = async (streamSequence: number): Promise<boolean> => {
+    const manager = await jetstreamManager(admin);
+    const durable = `realtime-gateway__${organizationInvalidationHandlers.ownershipTransferred}`;
+    return waitFor(
+      async () =>
+        (await manager.consumers.info('EVENTS', durable)).ack_floor.stream_seq >= streamSequence,
+      true,
+    );
+  };
+  // Refused by the membership fence after the handshake, not by a closed admission gate.
+  const fenced = 'Socket closed before readiness.';
+
+  it('applies an ownership transfer to both memberships across instances, once and in version order', async () => {
+    const previousOwnerId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d01';
+    const newOwnerId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d02';
+    const colleagueId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d03';
+    const elsewhereSessionId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d04';
+    const ticket = ownershipTicket;
+    const member = ownershipMember;
+    const applied = transferApplied;
+    // Nine handshakes: a source address of its own keeps the next tests within their budget.
+    const source = '192.0.2.41';
+
+    upstream.issue(ticket('ownerold'), member(previousOwnerId, 'owner'), true);
+    upstream.issue(ticket('ownernew'), member(newOwnerId, 'admin'), true);
+    upstream.issue(ticket('colleague'), member(colleagueId, 'member'), true);
+    upstream.issue(
+      ticket('elsewhere'),
+      {
+        ...session(newOwnerId, otherOrganizationId),
+        sessionId: elsewhereSessionId,
+        role: 'admin',
+      },
+      true,
+    );
+    const [previousOwner, newOwner, colleague, elsewhere] = await Promise.all([
+      connect(first.url, ticket('ownerold'), source),
+      connect(second.url, ticket('ownernew'), source),
+      connect(first.url, ticket('colleague'), source),
+      connect(second.url, ticket('elsewhere'), source),
+    ]);
+    const bothClosed = Promise.all([closed(previousOwner), closed(newOwner)]);
+
+    expect(await applied((await transfer(newOwnerId, previousOwnerId, 3)).streamSequence)).toBe(
+      true,
+    );
+    await Promise.race([
+      bothClosed,
+      delay(10_000).then(() => {
+        throw new Error('The transfer did not close both memberships.');
+      }),
+    ]);
+    expect(colleague.connected).toBe(true);
+    expect(elsewhere.connected).toBe(true);
+
+    // Each member returns only with the role the transfer gave it.
+    upstream.issue(ticket('ownerold2'), member(previousOwnerId, 'owner'), true);
+    upstream.issue(ticket('ownernew2'), member(newOwnerId, 'admin'), true);
+    await expect(connect(first.url, ticket('ownerold2'), source)).rejects.toThrow(fenced);
+    await expect(connect(second.url, ticket('ownernew2'), source)).rejects.toThrow(fenced);
+    upstream.issue(ticket('ownerold3'), member(previousOwnerId, 'admin'), true);
+    upstream.issue(ticket('ownernew3'), member(newOwnerId, 'owner'), true);
+    const [demoted, promoted] = await Promise.all([
+      connect(second.url, ticket('ownerold3'), source),
+      connect(first.url, ticket('ownernew3'), source),
+    ]);
+
+    // The same transfer again, then an older one that would give the ownership back: neither
+    // moves a membership fence, so the sockets opened with the current roles stay open.
+    expect(await applied((await transfer(newOwnerId, previousOwnerId, 3)).streamSequence)).toBe(
+      true,
+    );
+    expect(await applied((await transfer(previousOwnerId, newOwnerId, 2)).streamSequence)).toBe(
+      true,
+    );
+    await delay(300);
+    expect(demoted.connected).toBe(true);
+    expect(promoted.connected).toBe(true);
+    expect(colleague.connected).toBe(true);
+    expect(elsewhere.connected).toBe(true);
+    upstream.issue(ticket('ownerold4'), member(previousOwnerId, 'owner'), true);
+    await expect(connect(second.url, ticket('ownerold4'), source)).rejects.toThrow(fenced);
+  }, 40_000);
+
+  it('fences the former owner even while the cleanup of the new owner fails, and finishes on redelivery', async () => {
+    const previousOwnerId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d11';
+    const newOwnerId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d12';
+    const source = '192.0.2.42';
+    let failing = true;
+    const spies = [first, second].map(({ app }) => {
+      const recipients = app.get(ConnectionRecipients);
+      const cleanup = recipients.closeInvalidatedMember.bind(recipients);
+      return vi
+        .spyOn(recipients, 'closeInvalidatedMember')
+        .mockImplementation((organization: string, memberId: string) =>
+          failing && memberId === newOwnerId
+            ? Promise.reject(new Error('Cluster socket read timed out.'))
+            : cleanup(organization, memberId),
+        );
+    });
+    const newOwnerCleanups = (): number =>
+      spies.flatMap((spy) => spy.mock.calls).filter(([, memberId]) => memberId === newOwnerId)
+        .length;
+    try {
+      upstream.issue(ownershipTicket('failold'), ownershipMember(previousOwnerId, 'owner'), true);
+      upstream.issue(ownershipTicket('failnew'), ownershipMember(newOwnerId, 'admin'), true);
+      const [previousOwner, newOwner] = await Promise.all([
+        connect(first.url, ownershipTicket('failold'), source),
+        connect(second.url, ownershipTicket('failnew'), source),
+      ]);
+      const previousClosed = closed(previousOwner);
+      const newClosed = closed(newOwner);
+
+      const { streamSequence } = await transfer(newOwnerId, previousOwnerId, 3);
+      await Promise.race([
+        previousClosed,
+        delay(10_000).then(() => {
+          throw new Error('The former owner was not closed.');
+        }),
+      ]);
+      expect(await waitFor(() => Promise.resolve(newOwnerCleanups() > 0), true)).toBe(true);
+      expect(newOwner.connected).toBe(true);
+
+      // Both fences hold although the delivery failed: neither old role can come back.
+      upstream.issue(ownershipTicket('failold2'), ownershipMember(previousOwnerId, 'owner'), true);
+      upstream.issue(ownershipTicket('failnew2'), ownershipMember(newOwnerId, 'admin'), true);
+      await expect(connect(second.url, ownershipTicket('failold2'), source)).rejects.toThrow(
+        fenced,
+      );
+      await expect(connect(first.url, ownershipTicket('failnew2'), source)).rejects.toThrow(fenced);
+
+      failing = false;
+      await Promise.race([
+        newClosed,
+        delay(15_000).then(() => {
+          throw new Error('The redelivery did not close the new owner.');
+        }),
+      ]);
+      expect(await transferApplied(streamSequence)).toBe(true);
+      upstream.issue(ownershipTicket('failold3'), ownershipMember(previousOwnerId, 'admin'), true);
+      upstream.issue(ownershipTicket('failnew3'), ownershipMember(newOwnerId, 'owner'), true);
+      await Promise.all([
+        connect(first.url, ownershipTicket('failold3'), source),
+        connect(second.url, ownershipTicket('failnew3'), source),
+      ]);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  }, 40_000);
+
+  it('closes the transport of a socket that falls too far behind, and its client reconnects', async () => {
+    const userId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1d21';
+    const tickets = ['flood1', 'flood2', 'flood3'].map((label) => label.padEnd(43, 'k'));
+    for (const ticket of tickets) upstream.issue(ticket, session(userId, organizationId), true);
+    let nextTicket = 0;
+    const client = io(first.url, {
+      autoConnect: false,
+      transports: ['websocket'],
+      forceNew: true,
+      reconnectionDelay: 100,
+      reconnectionDelayMax: 200,
+      // A browser asks for a fresh single-use ticket on each reconnection.
+      auth: (provide) => {
+        provide({ token: tickets[nextTicket++] });
+      },
+      extraHeaders: { Origin: ALLOWED_ORIGIN, 'X-Forwarded-For': '192.0.2.43' },
+    });
+    sockets.push(client);
+    const flood: unknown[] = [];
+    client.on('change', (packet: { type?: string }) => {
+      if (packet.type === 'test.flood') flood.push(packet);
+    });
+    const hello = (): Promise<string> =>
+      new Promise((resolve) =>
+        client.once('hello', () => {
+          resolve(client.id ?? '');
+        }),
+      );
+    const firstHello = hello();
+    client.connect();
+    const firstId = await firstHello;
+    expect(await join(client)).toEqual({ ok: true });
+
+    const connections = first.app.get(ConnectionRecipients);
+    const owner = first.app.get(RealtimeGateway).server?.sockets.sockets.get(firstId);
+    if (owner === undefined) throw new Error('The socket is not on the first instance.');
+    // Hold the transport busy, as a client that stops reading would.
+    Object.defineProperty(owner.conn.transport, 'writable', {
+      configurable: true,
+      get: () => false,
+      set: () => undefined,
+    });
+    const recipient = (await connections.readTask(organizationId, taskKey)).find(
+      ({ socketId }) => socketId === firstId,
+    );
+    if (recipient === undefined) throw new Error('The socket is not a task subscriber.');
+    const fence = await connections.fence(recipient);
+    if (fence === null) throw new Error('The socket has no fence.');
+    const closed = new Promise<string>((resolve) =>
+      client.once('disconnect', (reason) => {
+        resolve(reason);
+      }),
+    );
+    const reconnected = hello();
+
+    await Promise.all(
+      Array.from({ length: 65 }, (_, index) =>
+        connections.deliver(recipient, `task:${taskId}`, fence, {
+          type: 'test.flood',
+          index,
+        }),
+      ),
+    );
+
+    expect(await closed).toBe('transport close');
+    const secondId = await Promise.race([
+      reconnected,
+      delay(10_000).then(() => {
+        throw new Error('The client did not reconnect.');
+      }),
+    ]);
+    expect(secondId).not.toBe(firstId);
+    expect(flood).toEqual([]);
+
+    // Resynchronization: the reconnected client joins again and receives the next notice.
+    expect(await join(client)).toEqual({ ok: true });
+    const current = (await connections.readTask(organizationId, taskKey)).find(
+      ({ socketId }) => socketId === secondId,
+    );
+    if (current === undefined) throw new Error('The reconnected socket is not a subscriber.');
+    const currentFence = await connections.fence(current);
+    if (currentFence === null) throw new Error('The reconnected socket has no fence.');
+    expect(
+      await connections.deliver(current, `task:${taskId}`, currentFence, {
+        type: 'test.flood',
+        index: 65,
+      }),
+    ).toBe(true);
+    expect(await waitFor(() => Promise.resolve(flood.length), 1)).toBe(1);
+    client.disconnect();
+  }, 30_000);
 
   it('answers a presence snapshot of the caller organization only', async () => {
     const watcherId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b61';

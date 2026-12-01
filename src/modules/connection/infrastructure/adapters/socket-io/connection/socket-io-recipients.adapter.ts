@@ -60,9 +60,57 @@ const handoffSchema = z.strictObject({
 // The wire envelope adds only its computed deadline and nesting above the publisher's lease bound.
 const maximumHandoffWireBytes = 8_256;
 const presenceDeliveryMs = 5_000;
+// Notices a socket may queue while its transport is still writing; beyond, it must resynchronize.
+const maximumQueuedPackets = 32;
+
+/** A notice authorized for one local socket, with what a later recheck needs. */
+interface LocalNotice {
+  // #region Properties
+  /** The session, room and fence it was authorized with, and its handoff deadline. */
+  readonly session: RealtimeSession;
+  readonly room: RealtimeRoom;
+  readonly fence: string;
+  readonly deadline: number;
+  readonly packet: unknown;
+  readonly stillCurrent?: (() => boolean) | undefined;
+  readonly onEmitted?: (() => void) | undefined;
+  // #endregion
+}
+
+/** A queued notice and the timer that resynchronizes the socket if it is still queued at expiry. */
+interface QueuedNotice extends LocalNotice {
+  // #region Properties
+  /** Fires at the notice's deadline. */
+  readonly expiry: ReturnType<typeof setTimeout>;
+  // #endregion
+}
+
+/** Outcome of assessing a notice again: emit it, drop it silently, or resynchronize the socket. */
+type NoticeVerdict = 'authorized' | 'revoked' | 'stale';
+
+/** The ordered notices one socket waits for, and the listeners that release them. */
+interface SocketBacklog {
+  // #region Properties
+  /** Queued notices in arrival order. */
+  readonly notices: QueuedNotice[];
+  flushing: boolean;
+  disarm: (() => void) | undefined;
+  readonly release: () => void;
+  // #endregion
+}
 
 function isInLocalRoom(socket: Socket, room: RealtimeRoom): boolean {
   return socket.connected && socket.rooms.has(room);
+}
+
+// Read afresh at each step: a write or an await can change it.
+function isWritable(socket: Socket): boolean {
+  return socket.conn.transport.writable;
+}
+
+function emitNotice(socket: Socket, notice: LocalNotice): void {
+  socket.emit('change', notice.packet);
+  notice.onEmitted?.();
 }
 
 /** Uses server-owned Socket.IO indexes and the Redis adapter for cross-instance control. */
@@ -79,6 +127,9 @@ export class SocketIoRecipients implements RecipientTransport {
     const after = recipientCursorSchema.safeParse(cursor);
     respond(room.success && after.success ? this.localPage(room.data, after.data) : null);
   };
+
+  /** Notices each local socket waits to receive, in order, while its transport is busy. */
+  private readonly backlogs = new WeakMap<Socket, SocketBacklog>();
   // #endregion
 
   // #region Constructor
@@ -175,19 +226,27 @@ export class SocketIoRecipients implements RecipientTransport {
     if (socket === undefined) return;
     const session = this.readySession(socket);
     if (session === null) return;
-    const emitted = await this.emitLocal(
+    const { noticeId } = delivery;
+    // Records a tracked socket only once the notice is really emitted, which may happen after this
+    // handoff returned: a queued notice must not hold the inbox's shared capacity.
+    const recordEmission =
+      noticeId === undefined
+        ? undefined
+        : (): void => {
+            void this.registry
+              .markNoticeDelivered(session.organizationId, noticeId, socket.id)
+              .catch(() => undefined);
+          };
+    await this.emitLocal(
       socket,
       session,
       delivery.room,
       delivery.fence,
       deadline,
       delivery.packet,
+      undefined,
+      recordEmission,
     );
-    if (emitted && delivery.noticeId !== undefined) {
-      await this.registry
-        .markNoticeDelivered(session.organizationId, delivery.noticeId, socket.id)
-        .catch(() => undefined);
-    }
   }
 
   /** Rechecks local socket authorization and presence freshness before emitting. */
@@ -260,7 +319,12 @@ export class SocketIoRecipients implements RecipientTransport {
     });
   }
 
-  /** Rechecks the owner state after Redis returns and emits synchronously on the local transport. */
+  /**
+   * Checks the owner state after Redis returns, then emits or queues the notice. Resolves whether
+   * the notice was accepted (emitted or queued), never waiting for a queued emission: callers that
+   * share capacity, such as the inbox and presence fan-out, stay free. `onEmitted` runs only when
+   * the notice really leaves.
+   */
   private async emitLocal(
     socket: Socket,
     session: RealtimeSession,
@@ -269,20 +333,154 @@ export class SocketIoRecipients implements RecipientTransport {
     deadline: number,
     packet: unknown,
     stillCurrent?: () => boolean,
+    onEmitted?: () => void,
   ): Promise<boolean> {
-    if (stillCurrent?.() === false || !isInLocalRoom(socket, room)) return false;
-    const allowed = await this.registry.hasSubscription(socket.id, session, fence, room);
-    if (
-      allowed &&
-      stillCurrent?.() !== false &&
-      this.available() &&
-      isInLocalRoom(socket, room) &&
-      Date.now() < Math.min(deadline, session.expiresAt)
-    ) {
-      socket.volatile.emit('change', packet);
+    const notice: LocalNotice = { session, room, fence, deadline, packet, stillCurrent, onEmitted };
+    if ((await this.assess(socket, notice)) !== 'authorized') return false;
+    return this.send(socket, notice);
+  }
+
+  /**
+   * Repeats the owner checks. `revoked`: the socket left the room, its fence moved or a newer
+   * presence superseded the notice; the client must not receive it. `stale`: the deadline passed,
+   * the replica is unavailable or the fence could not be read; the client may miss a change.
+   */
+  private async assess(socket: Socket, notice: LocalNotice): Promise<NoticeVerdict> {
+    const { session, room, fence, deadline, stillCurrent } = notice;
+    if (stillCurrent?.() === false || !isInLocalRoom(socket, room)) return 'revoked';
+    let allowed: boolean;
+    try {
+      allowed = await this.registry.hasSubscription(socket.id, session, fence, room);
+    } catch {
+      return 'stale';
+    }
+    if (!allowed || stillCurrent?.() === false || !isInLocalRoom(socket, room)) return 'revoked';
+    if (!this.available() || Date.now() >= Math.min(deadline, session.expiresAt)) return 'stale';
+    return 'authorized';
+  }
+
+  /**
+   * Emits at once while the transport is writable and nothing waits; otherwise queues the notice
+   * under the gateway's control. A volatile emit would discard it while the transport still writes
+   * the previous packet, and a plain emit would leave it in Engine.IO's buffer past a later
+   * revocation. A socket that would queue more than `maximumQueuedPackets` is resynchronized.
+   */
+  private send(socket: Socket, notice: LocalNotice): boolean {
+    const existing = this.backlogs.get(socket);
+    if (existing === undefined && isWritable(socket)) {
+      emitNotice(socket, notice);
       return true;
     }
-    return false;
+    const backlog = existing ?? this.openBacklog(socket);
+    if (backlog.notices.length >= maximumQueuedPackets) {
+      this.resynchronize(socket, backlog);
+      return false;
+    }
+    const expiry = setTimeout(
+      () => {
+        this.resynchronize(socket, backlog);
+      },
+      Math.max(0, Math.min(notice.deadline, notice.session.expiresAt) - Date.now()),
+    );
+    expiry.unref();
+    backlog.notices.push({ ...notice, expiry });
+    this.arm(socket, backlog);
+    return true;
+  }
+
+  /** Starts a backlog that is discarded when the connection closes. */
+  private openBacklog(socket: Socket): SocketBacklog {
+    const onClose = (): void => {
+      const current = this.backlogs.get(socket);
+      if (current !== undefined) this.closeBacklog(socket, current);
+    };
+    socket.conn.once('close', onClose);
+    const backlog: SocketBacklog = {
+      notices: [],
+      flushing: false,
+      disarm: undefined,
+      release: () => socket.conn.off('close', onClose),
+    };
+    this.backlogs.set(socket, backlog);
+    return backlog;
+  }
+
+  /** Waits for the transport to finish its write, or for a new transport after an upgrade. */
+  private arm(socket: Socket, backlog: SocketBacklog): void {
+    if (backlog.flushing || backlog.disarm !== undefined) return;
+    if (isWritable(socket)) {
+      void this.flush(socket, backlog);
+      return;
+    }
+    const transport = socket.conn.transport;
+    const wake = (): void => {
+      backlog.disarm?.();
+      void this.flush(socket, backlog);
+    };
+    // Engine.IO transports emit `ready` once writable again; `drain` comes before that flag is set.
+    transport.on('ready', wake);
+    socket.conn.on('upgrade', wake);
+    backlog.disarm = () => {
+      transport.off('ready', wake);
+      socket.conn.off('upgrade', wake);
+      backlog.disarm = undefined;
+    };
+  }
+
+  /**
+   * Emits queued notices in order, one per transport write, after assessing each again. A revoked
+   * notice is dropped silently; a stale one resynchronizes the socket.
+   */
+  private async flush(socket: Socket, backlog: SocketBacklog): Promise<void> {
+    if (backlog.flushing) return;
+    backlog.flushing = true;
+    let waiting = false;
+    try {
+      while (this.backlogs.get(socket) === backlog && backlog.notices.length > 0) {
+        const head = backlog.notices[0];
+        if (head === undefined || !isWritable(socket)) {
+          waiting = true;
+          break;
+        }
+        const verdict = await this.assess(socket, head);
+        if (backlog.notices[0] !== head) continue;
+        if (verdict === 'stale') {
+          this.resynchronize(socket, backlog);
+          break;
+        }
+        if (verdict === 'authorized' && !isWritable(socket)) {
+          waiting = true;
+          break;
+        }
+        backlog.notices.shift();
+        clearTimeout(head.expiry);
+        if (verdict === 'authorized') emitNotice(socket, head);
+      }
+    } finally {
+      backlog.flushing = false;
+    }
+    if (this.backlogs.get(socket) !== backlog) return;
+    if (waiting) this.arm(socket, backlog);
+    else if (backlog.notices.length === 0) this.closeBacklog(socket, backlog);
+  }
+
+  /**
+   * Closes the transport of a socket that could miss a change it is entitled to (too far behind,
+   * expired or unverifiable queued notice): the client sees a transport close, reconnects with a
+   * fresh ticket and refetches. A Socket.IO server disconnect would stop its reconnection.
+   */
+  private resynchronize(socket: Socket, backlog: SocketBacklog): void {
+    if (this.backlogs.get(socket) !== backlog) return;
+    this.closeBacklog(socket, backlog);
+    socket.conn.close(true);
+  }
+
+  /** Forgets the backlog and the notices it still holds. */
+  private closeBacklog(socket: Socket, backlog: SocketBacklog): void {
+    if (this.backlogs.get(socket) === backlog) this.backlogs.delete(socket);
+    backlog.disarm?.();
+    backlog.release();
+    for (const notice of backlog.notices.splice(0)) clearTimeout(notice.expiry);
   }
 
   private readySession(socket: Socket): RealtimeSession | null {

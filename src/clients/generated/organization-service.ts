@@ -110,11 +110,11 @@ export type BadRequestResponse = Problem;
 export type InternalTokenRefusedResponse = Problem;
 
 /**
- * The internal token is valid but the route does not accept its issuer
- * (`auth.issuer-not-allowed`) or its actor (`auth.actor-not-allowed`), or the route requires
- * an organization the token does not carry (`auth.organization-required`).
+ * `auth.issuer-not-allowed` for another issuer, `auth.actor-not-allowed` for another actor type
+ * or ID, or `auth.organization-not-allowed` for a verified token scoped to an organization: the
+ * memberships of an account span its organizations, so the route takes no organization claim.
  */
-export type InternalAccessRefusedResponse = Problem;
+export type AccountMembershipsAccessRefusedResponse = Problem;
 
 /**
  * `organization.unavailable` when Organization cannot read the memberships of the account.
@@ -310,7 +310,7 @@ export type listAccountMembershipsInternalResponse401 = {
 }
 
 export type listAccountMembershipsInternalResponse403 = {
-  data: InternalAccessRefusedResponse
+  data: AccountMembershipsAccessRefusedResponse
   status: 403
 }
 

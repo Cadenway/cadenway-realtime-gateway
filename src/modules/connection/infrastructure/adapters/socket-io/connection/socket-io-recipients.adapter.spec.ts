@@ -1,3 +1,5 @@
+import { EventEmitter } from 'node:events';
+
 import type { Server } from 'socket.io';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -7,6 +9,7 @@ import { SocketIoRecipients } from './socket-io-recipients.adapter.js';
 
 const organizationId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b2f';
 const taskRoom = 'task:019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b30';
+const otherRoom = 'task:019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b40';
 
 function session(): RealtimeSession {
   return {
@@ -21,12 +24,19 @@ function session(): RealtimeSession {
 }
 
 function socket(id: string, rooms: readonly string[] = [taskRoom]) {
+  // The Engine.IO connection: its transport is busy while it writes, and it drains afterwards.
+  const conn = Object.assign(new EventEmitter(), {
+    transport: Object.assign(new EventEmitter(), { writable: true }),
+    close: vi.fn(),
+  });
   return {
     id,
     connected: true,
     rooms: new Set(rooms),
     data: { realtimeReady: true, realtimeSession: session() },
-    volatile: { emit: vi.fn() },
+    conn,
+    emit: vi.fn(),
+    disconnect: vi.fn(),
   };
 }
 
@@ -67,16 +77,18 @@ function replica(
   };
 }
 
-function handoff(socketId: string, deadline = Date.now() + 5_000): string {
-  return JSON.stringify({
-    deadline,
-    delivery: {
-      socketId,
-      room: taskRoom,
-      fence: '4',
-      packet: { type: 'task.updated.v1' },
-    },
-  });
+function handoff(
+  socketId: string,
+  deadline = Date.now() + 5_000,
+  packet: unknown = { type: 'task.updated.v1' },
+  room = taskRoom,
+): string {
+  return JSON.stringify({ deadline, delivery: { socketId, room, fence: '4', packet } });
+}
+
+/** Lets pending registry replies and queued handoffs settle. */
+function turn(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 describe('owning socket replica', () => {
@@ -184,10 +196,176 @@ describe('owning socket replica', () => {
       taskRoom,
     );
     expect(second.registry.hasSubscription).not.toHaveBeenCalled();
-    expect(target.volatile.emit).toHaveBeenCalledExactlyOnceWith('change', {
+    expect(target.emit).toHaveBeenCalledExactlyOnceWith('change', {
       type: 'task.updated.v1',
     });
-    expect(other.volatile.emit).not.toHaveBeenCalled();
+    expect(other.emit).not.toHaveBeenCalled();
+  });
+
+  it('returns once a notice is queued and emits queued notices in order once writable', async () => {
+    const target = socket('socket');
+    const { receiver } = replica([target]);
+
+    await receiver.receive(handoff(target.id));
+    target.conn.transport.writable = false;
+    await receiver.receive(
+      handoff(target.id, Date.now() + 5_000, { type: 'git.links-changed.v1' }),
+    );
+    await receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'comment.created.v1' }));
+    expect(target.emit).toHaveBeenCalledOnce();
+
+    // As in Engine.IO: `drain` while still not writable, then `ready` once writable.
+    target.conn.transport.emit('drain');
+    await turn();
+    expect(target.emit).toHaveBeenCalledOnce();
+    target.conn.transport.writable = true;
+    target.conn.transport.emit('ready');
+    await turn();
+
+    expect(target.emit.mock.calls).toEqual([
+      ['change', { type: 'task.updated.v1' }],
+      ['change', { type: 'git.links-changed.v1' }],
+      ['change', { type: 'comment.created.v1' }],
+    ]);
+    expect(target.conn.close).not.toHaveBeenCalled();
+  });
+
+  it('drops a queued notice silently after an eviction or a fence move and keeps the others', async () => {
+    const target = socket('socket', [taskRoom, otherRoom]);
+    const { receiver, registry } = replica([target]);
+    target.conn.transport.writable = false;
+    await receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'evicted' }, otherRoom));
+    await receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'fenced' }));
+    await receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'kept' }));
+
+    target.rooms.delete(otherRoom);
+    registry.hasSubscription.mockResolvedValueOnce(false);
+    target.conn.transport.writable = true;
+    target.conn.transport.emit('ready');
+    await turn();
+
+    expect(target.emit.mock.calls).toEqual([['change', { type: 'kept' }]]);
+    expect(target.conn.close).not.toHaveBeenCalled();
+  });
+
+  it('closes the transport of a socket more than 32 notices behind so its client reconnects', async () => {
+    const target = socket('socket');
+    const { receiver } = replica([target]);
+    target.conn.transport.writable = false;
+    for (let notice = 0; notice < 32; notice += 1) await receiver.receive(handoff(target.id));
+    expect(target.conn.close).not.toHaveBeenCalled();
+
+    await receiver.receive(handoff(target.id));
+
+    expect(target.conn.close).toHaveBeenCalledExactlyOnceWith(true);
+    expect(target.disconnect).not.toHaveBeenCalled();
+    target.conn.transport.writable = true;
+    target.conn.transport.emit('ready');
+    await turn();
+    expect(target.emit).not.toHaveBeenCalled();
+  });
+
+  it('closes the transport when a queued notice expires or can no longer be verified', async () => {
+    const expiring = socket('expiring');
+    const unverifiable = socket('unverifiable');
+    const { receiver, registry } = replica([expiring, unverifiable]);
+    expiring.conn.transport.writable = false;
+    unverifiable.conn.transport.writable = false;
+    await receiver.receive(handoff(expiring.id, Date.now() + 30));
+    await receiver.receive(handoff(unverifiable.id));
+
+    await vi.waitFor(() => {
+      expect(expiring.conn.close).toHaveBeenCalledExactlyOnceWith(true);
+    });
+    registry.hasSubscription.mockRejectedValueOnce(new Error('Redis unavailable'));
+    unverifiable.conn.transport.writable = true;
+    unverifiable.conn.transport.emit('ready');
+    await turn();
+
+    expect(unverifiable.conn.close).toHaveBeenCalledExactlyOnceWith(true);
+    expect(expiring.emit).not.toHaveBeenCalled();
+    expect(unverifiable.emit).not.toHaveBeenCalled();
+  });
+
+  it('records a tracked queued notice only when it is emitted, and never after a close', async () => {
+    const emitted = socket('emitted');
+    const closed = socket('closed');
+    const { receiver, registry } = replica([emitted, closed]);
+    const tracked = (socketId: string) => {
+      const value = JSON.parse(handoff(socketId)) as { delivery: { noticeId?: string } };
+      value.delivery.noticeId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b35';
+      return JSON.stringify(value);
+    };
+    emitted.conn.transport.writable = false;
+    closed.conn.transport.writable = false;
+    await receiver.receive(tracked(emitted.id));
+    await receiver.receive(tracked(closed.id));
+    expect(registry.markNoticeDelivered).not.toHaveBeenCalled();
+
+    closed.conn.emit('close');
+    emitted.conn.transport.writable = true;
+    emitted.conn.transport.emit('ready');
+    await turn();
+
+    expect(registry.markNoticeDelivered).toHaveBeenCalledExactlyOnceWith(
+      organizationId,
+      '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b35',
+      emitted.id,
+    );
+    expect(closed.emit).not.toHaveBeenCalled();
+  });
+
+  it('frees the inbox at once for stalled sockets, so a healthy socket still receives', async () => {
+    const stalled = [socket('stalled-a'), socket('stalled-b')];
+    const healthy = socket('healthy');
+    const { receiver } = replica([...stalled, healthy]);
+    let inFlight = 0;
+    let mostInFlight = 0;
+    // Counts handoffs as the Redis inbox does against its replica-wide capacity.
+    const inbox = async (serialized: string): Promise<void> => {
+      inFlight += 1;
+      mostInFlight = Math.max(mostInFlight, inFlight);
+      try {
+        await receiver.receive(serialized);
+      } finally {
+        inFlight -= 1;
+      }
+    };
+    for (const target of stalled) target.conn.transport.writable = false;
+
+    await Promise.all(
+      stalled.flatMap((target) => Array.from({ length: 32 }, () => inbox(handoff(target.id)))),
+    );
+    await inbox(handoff(healthy.id));
+
+    expect(inFlight).toBe(0);
+    expect(healthy.emit).toHaveBeenCalledOnce();
+    for (const target of stalled) {
+      expect(target.emit).not.toHaveBeenCalled();
+      expect(target.conn.close).not.toHaveBeenCalled();
+    }
+    expect(mostInFlight).toBeLessThanOrEqual(64);
+  });
+
+  it('does not let a blocked socket first in the room delay presence to the others', async () => {
+    const room = `org:${organizationId}`;
+    const blocked = socket('blocked', [room]);
+    const healthy = socket('healthy', [room]);
+    const { receiver } = replica(
+      [blocked, healthy],
+      new Map([[room, new Set([blocked.id, healthy.id])]]),
+    );
+    blocked.conn.transport.writable = false;
+    const packet = { type: 'user.status-changed.v1' };
+
+    await receiver.deliverPresence(organizationId, packet, () => true);
+
+    expect(healthy.emit).toHaveBeenCalledExactlyOnceWith('change', packet);
+    expect(blocked.emit).not.toHaveBeenCalled();
+    blocked.conn.transport.writable = true;
+    blocked.conn.transport.emit('ready');
+    await turn();
+    expect(blocked.emit).toHaveBeenCalledExactlyOnceWith('change', packet);
   });
 
   it('drops a handoff revoked after publication and before the owning replica can emit', async () => {
@@ -198,7 +376,7 @@ describe('owning socket replica', () => {
     await receiver.receive(handoff(target.id));
 
     expect(registry.hasSubscription).toHaveBeenCalledOnce();
-    expect(target.volatile.emit).not.toHaveBeenCalled();
+    expect(target.emit).not.toHaveBeenCalled();
   });
 
   it('drops an expired handoff and one that completes after local availability is lost', async () => {
@@ -213,7 +391,7 @@ describe('owning socket replica', () => {
       return Promise.resolve(true);
     });
     await receiver.receive(handoff(target.id));
-    expect(target.volatile.emit).not.toHaveBeenCalled();
+    expect(target.emit).not.toHaveBeenCalled();
   });
 
   it('records only emitted tracked handoffs and tolerates a recording failure', async () => {
@@ -234,7 +412,7 @@ describe('owning socket replica', () => {
     target.rooms.add(taskRoom);
     registry.markNoticeDelivered.mockRejectedValueOnce(new Error('Redis unavailable'));
     await expect(receiver.receive(tracked())).resolves.toBeUndefined();
-    expect(target.volatile.emit).toHaveBeenCalledOnce();
+    expect(target.emit).toHaveBeenCalledOnce();
     expect(registry.markNoticeDelivered).toHaveBeenCalledExactlyOnceWith(
       organizationId,
       noticeId,
@@ -262,8 +440,8 @@ describe('owning socket replica', () => {
       target.id,
       target.data.realtimeSession,
     );
-    expect(target.volatile.emit).toHaveBeenCalledExactlyOnceWith('change', packet);
-    expect(staleForeign.volatile.emit).not.toHaveBeenCalled();
+    expect(target.emit).toHaveBeenCalledExactlyOnceWith('change', packet);
+    expect(staleForeign.emit).not.toHaveBeenCalled();
   });
 
   it('does not emit an old online status after a newer invisible member becomes offline', async () => {
@@ -288,6 +466,6 @@ describe('owning socket replica', () => {
     completeAuthorization(true);
     await oldDelivery;
 
-    expect(target.volatile.emit).toHaveBeenCalledExactlyOnceWith('change', invisible);
+    expect(target.emit).toHaveBeenCalledExactlyOnceWith('change', invisible);
   });
 });

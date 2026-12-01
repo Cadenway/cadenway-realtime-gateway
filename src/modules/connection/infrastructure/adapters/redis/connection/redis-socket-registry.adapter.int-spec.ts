@@ -334,7 +334,8 @@ describe('Redis socket registry across two gateway instances', () => {
       connected: true,
       rooms: new Set([room]),
       data: { realtimeReady: true, realtimeSession: session },
-      volatile: { emit: vi.fn() },
+      conn: { transport: { writable: true } },
+      emit: vi.fn(),
     };
     const server = { sockets: { sockets: new Map([[socketId, socket]]) } } as unknown as Server;
     const receiver = new SocketIoRecipients(
@@ -381,7 +382,7 @@ describe('Redis socket registry across two gateway instances', () => {
     expect(await second.noticeDelivered(session.organizationId, noticeId, socketId)).toBe(false);
     socket.rooms.add(room);
     await receiver.receive(await send());
-    expect(socket.volatile.emit).toHaveBeenCalledOnce();
+    expect(socket.emit).toHaveBeenCalledOnce();
     expect(await second.noticeDelivered(session.organizationId, noticeId, socketId)).toBe(true);
     const count = captured.mock.calls.length;
     expect(await second.publish(socketId, session, fence, room, {}, noticeId)).toBe(true);

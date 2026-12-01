@@ -214,8 +214,30 @@ export class ConnectionRecipients {
     version: number,
     role: RealtimeSession['role'],
   ): Promise<void> {
-    await this.registry.markMembershipRole(organizationId, memberId, version, role);
-    await this.closeMember(organizationId, memberId);
+    await this.fenceMemberRole(organizationId, memberId, version, role);
+    await this.closeInvalidatedMember(organizationId, memberId);
+  }
+
+  /**
+   * Records a membership role at its version without closing sockets. From then on every
+   * registration, room join and delivery of an older registration or another role is refused;
+   * a lower or equal version changes nothing.
+   */
+  public fenceMemberRole(
+    organizationId: string,
+    memberId: string,
+    version: number,
+    role: RealtimeSession['role'],
+  ): Promise<void> {
+    return this.registry.markMembershipRole(organizationId, memberId, version, role);
+  }
+
+  /**
+   * Closes the membership's sockets in the organization whose registration no longer passes the
+   * recorded fences. Idempotent: a current socket is kept.
+   */
+  public closeInvalidatedMember(organizationId: string, memberId: string): Promise<void> {
+    return this.closeMember(organizationId, memberId);
   }
 
   /** Refuses deliveries still carrying the previous visibility epoch. */

@@ -40,7 +40,11 @@ services:
 
   # Creates the EVENTS stream once, with the settings of cadenway-ops
   # (compose/nats/ensure-streams.sh), then exits: the gateway may not create a stream and refuses
-  # to start without it. An existing stream is left as it is.
+  # to start without it. An existing stream is left as it is. The advisory latch captures every
+  # admission-gating durable, flagged ones included: a gateway accepts a latch that covers its own
+  # durables. A latch created before relay-organization-ownership-transferred lacks its subjects:
+  # delete REALTIME_AUTHORIZATION_ADVISORIES (or the nats-data volume) before enabling
+  # REALTIME_OWNERSHIP_TRANSFERS_ENABLED.
   nats-streams:
     image: natsio/nats-box:0.20.2-nonroot@sha256:d00bffed51ea1a29e58852698bde37020d306af55585882f88dbcf09dd86f5fe
     entrypoint: ['/bin/sh', '-c']
@@ -53,9 +57,10 @@ services:
         ( nats stream info REALTIME_AUTHORIZATION_ADVISORIES >/dev/null 2>&1 ||
         ( subjects='';
         for handler in relay-session-revoked relay-session-organization-changed relay-member-removed
-        relay-member-role-changed relay-space-updated relay-space-access-changed
-        relay-space-access-republished relay-space-deleted relay-list-access-changed
-        relay-list-deleted relay-task-trashed relay-task-purged relay-task-updated; do
+        relay-member-role-changed relay-organization-ownership-transferred relay-space-updated
+        relay-space-access-changed relay-space-access-republished relay-space-deleted
+        relay-list-access-changed relay-list-deleted relay-task-trashed relay-task-purged
+        relay-task-updated; do
           for kind in MAX_DELIVERIES MSG_TERMINATED; do
             subject='$$JS.EVENT.ADVISORY.CONSUMER.'"$$kind"'.EVENTS.realtime-gateway__'"$$handler";
             subjects="$${subjects:+$$subjects,}$$subject";

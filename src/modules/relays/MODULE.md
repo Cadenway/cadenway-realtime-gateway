@@ -27,6 +27,39 @@ Session revocation and organization switches, membership removal and role change
 visibility and deletion, task creation, update, status, archive, unarchive, trash, restore and purge, and comment creation use the
 individual versioned durables in the published realtime contract.
 
+Organization's `organization.ownership-transferred.v1` changes two memberships at once: the new
+owner becomes `owner` and the previous owner becomes `admin`, each with its own
+`membershipVersion`. The handler applies each of them as a `member.role-changed.v1` of that version,
+but fences both before closing any socket: first the membership marker in Redis of the previous
+owner (the privilege reduction), then that of the new owner, each recording the role and keeping
+the greatest version. Only then does Connection close, for each membership in the same order, its
+sockets in that organization whose registration no longer matches. A slow or failed cleanup thus
+never leaves the former owner with owner authority: from the fence on, an old registration, room
+join or delivery is refused. Every cleanup is attempted, and the first failure is rethrown for
+redelivery, which finds the fences in place and completes the cleanup. The members reconnect with
+their new roles; a ticket still carrying the old role is refused. A redelivery, a repeated fact,
+or a version a later role change or removal already passed changes no marker and closes nothing.
+`member.role-changed.v1` keeps fencing then closing its single membership. No browser notice is sent, as for
+role changes. The handler reads the fact with the organization-service validator of the installed
+contracts: `asyncapi/realtime-gateway.yaml` of `@cadenway/contracts` 0.51.0 does not list this
+channel yet, and the organization-service contract plans to add it there with this handler.
+
+Its durable, `relay-organization-ownership-transferred`, reads the whole retained history like
+`relay-member-role-changed`, uses the extended invalidation redelivery schedule and, once
+enabled, gates admission with the other authorization invalidation durables. It starts only when
+`REALTIME_OWNERSHIP_TRANSFERS_ENABLED` is enabled. Roll it out in two steps:
+
+1. Grant the durable to the realtime identity and add its two advisory subjects to the
+   `REALTIME_AUTHORIZATION_ADVISORIES` latch:
+   `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.EVENTS.realtime-gateway__relay-organization-ownership-transferred`
+   and the same with `MSG_TERMINATED`. Replicas without the durable keep admitting: each replica
+   requires the latch to cover the subjects of its own gating durables and tolerates others
+   (`subjectMatch: 'covers'`).
+2. Enable the switch. A replica with the durable keeps admission closed while the latch lacks its
+   subjects.
+
+Enable it on every environment before organization-service accepts transfers of ownership.
+
 Task creation, archive, unarchive, trash and restore send `list.tasks-changed.v1` to the
 fact's list; an update with a different `previousListId` sends it to the former list. These
 notices have durables of their own, never shared with an authorization invalidation, so a notice
@@ -43,8 +76,8 @@ durable. They use the extended invalidation redelivery schedule (32 deliveries w
 one hour). From the second delivery of a fact on, Connection records each socket served in a
 Redis set per notice, kept 24 hours, so a later redelivery skips completed handoffs; a first
 delivery records nothing, so the sets exist only for retried facts. Sockets served again (by the
-first redelivery, or after the 24 hours) are deduplicated by clients through the notice id. Recording follows emission on the owning replica and is best-effort; browser transport remains
-volatile. List decisions are shared per session, session version, role and visibility fence within a fact, while each
+first redelivery, or after the 24 hours) are deduplicated by clients through the notice id. Recording follows emission on the owning replica and is best-effort; the owning replica emits in
+order and disconnects a socket that falls too far behind (see the Connection module). List decisions are shared per session, session version, role and visibility fence within a fact, while each
 socket retains its own fence through delivery. A failed handoff stops when the fence is absent or
 unchanged and retries authorization only when it moved.
 
@@ -115,7 +148,8 @@ names during the same period (see the Connection module).
   hidden task content enters a broad organization room.
 - The socket admission gate closes on broker or consumer unavailability. It reopens after the
   current broker connection confirms that the authorization invalidation durables have caught up
-  and the persistent advisory stream is empty. Each replica checks the stream continuously and
+  and the persistent advisory stream, which must capture the terminal advisories of at least those
+  durables, is empty. Each replica checks the stream continuously and
   closes existing transports if the stream is unavailable, has a terminal advisory, or the last
   successful probe is stale. The advisory remains until an operator reconciles the authorities.
 - Each relay processes at most eight recipient checks concurrently. Within each delivery batch,
@@ -133,5 +167,6 @@ the task subscription so the next join records its current placement. Task's cur
 still match the producer's space and list before a relay is delivered.
 With paged discovery enabled, each replica returns one bounded page of ready recipients to Connection.
 The relay processes a page before requesting the next, so a large room cannot require one full-cluster
-socket snapshot per notice. A missing page or invalid acknowledgement fails the broker attempt. Browser notifications
-are volatile, and clients must refresh affected resources through the API after lost notifications.
+socket snapshot per notice. A missing page or invalid acknowledgement fails the broker attempt. Notices are not
+replayed after a disconnection, and clients must refresh affected resources through the API after
+they reconnect.

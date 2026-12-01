@@ -63,7 +63,8 @@ that is unknown, expired or already used closes the socket.
 ### Revocation
 
 The gateway listens to `session.revoked`, `member.removed` and role changes, and closes the sockets
-concerned.
+concerned. Role changes include the two memberships of `organization.ownership-transferred.v1`
+(behind `REALTIME_OWNERSHIP_TRANSFERS_ENABLED`).
 
 ### Reconnection
 

@@ -70,7 +70,19 @@ slot, and leaving frees one. An authorized request for a new selection at capaci
 - The task-key index is written only after a stable Task UUID
   has been authorized. Redis verifies the exact lease, epoch and room while publishing a short-lived
   handoff to its owning replica. Only that replica rechecks the lease and emits to its own socket.
-  For tracked redeliveries it records the socket after emission, with a 24-hour retention; a failed
+  The emission is ordered, not volatile. A notice is emitted at once while the transport is
+  writable and nothing waits; otherwise it waits in a per-socket queue the gateway keeps, not in
+  Engine.IO's buffer. Each time the transport finishes a write (or is upgraded), the head of the
+  queue is authorized again with the same checks as a handoff (local room, Redis fence of the
+  room, availability, deadline) and emitted, or dropped silently if the socket lost access
+  meanwhile. So two notices sent back to back both arrive, in order, and a revocation before the
+  write still withholds the second. A handoff returns as soon as its notice is emitted or queued,
+  so queued notices never hold the inbox's replica-wide capacity, and presence fan-out does not
+  wait for a busy socket. A tracked socket is recorded as served only when its notice is really
+  emitted. The socket's transport is closed (not a Socket.IO server disconnect, which would stop
+  the client's reconnection) when it would queue a 33rd notice, when a queued notice reaches its
+  deadline, or when a queued notice cannot be verified (unavailable fence or replica); the client
+  then reconnects with a fresh ticket and refetches. A closed connection discards its queue. For tracked redeliveries it records the socket after emission, with a 24-hour retention; a failed
   recording is ignored and may cause a duplicate on a later redelivery.
 - Task, list and organization-room notices use a private Socket.IO server event to read at most
   32 ready recipients per replica at a time after `REALTIME_PAGED_RECIPIENTS_ENABLED=true`. The coordinator advances a shared cursor only past the socket IDs covered

@@ -79,6 +79,12 @@ export interface AppConfig
    */
   readonly REALTIME_STATUS_MESSAGE_RELAYS_ENABLED: boolean;
 
+  /**
+   * Applies ownership transfers to open connections after the broker grants their durable; the
+   * durable then gates admission like the other authorization invalidations.
+   */
+  readonly REALTIME_OWNERSHIP_TRANSFERS_ENABLED: boolean;
+
   /** Selects paged discovery only after every replica can answer the page protocol. */
   readonly REALTIME_PAGED_RECIPIENTS_ENABLED: boolean;
   readonly ORGANIZATION_SERVICE_URL: string;
@@ -176,6 +182,10 @@ export const appConfigSchema: z.ZodType<AppConfig> = z.object({
     .default('false')
     .transform((value) => value === 'true'),
   REALTIME_STATUS_MESSAGE_RELAYS_ENABLED: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((value) => value === 'true'),
+  REALTIME_OWNERSHIP_TRANSFERS_ENABLED: z
     .enum(['true', 'false'])
     .default('false')
     .transform((value) => value === 'true'),
