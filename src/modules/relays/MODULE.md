@@ -27,6 +27,30 @@ Session revocation and organization switches, membership removal and role change
 visibility and deletion, task creation, update, status, archive, unarchive, trash, restore and purge, and comment creation use the
 individual versioned durables in the published realtime contract.
 
+Organization's `organization.ownership-transferred.v1` changes two memberships at once: the new
+owner becomes `owner` and the previous owner becomes `admin`, each with its own
+`membershipVersion`. The handler applies each of them exactly as a `member.role-changed.v1` of that
+version, new owner first: the membership marker in Redis records the role and keeps the greatest
+version, then Connection closes only the membership's sockets in that organization whose
+registration no longer matches. The members reconnect with their new roles; a ticket still carrying
+the old role is refused. A redelivery, a repeated fact, or a version a later role change or removal
+already passed changes no marker and closes nothing. A failure on the second membership leaves the
+fact for redelivery, which finds the first one already applied. No browser notice is sent, as for
+role changes. The handler reads the fact with the organization-service validator of the installed
+contracts: `asyncapi/realtime-gateway.yaml` of `@cadenway/contracts` 0.51.0 does not list this
+channel yet, and the organization-service contract plans to add it there with this handler.
+
+Its durable, `relay-organization-ownership-transferred`, reads the whole retained history like
+`relay-member-role-changed`, uses the extended invalidation redelivery schedule and, once
+enabled, gates admission with the other authorization invalidation durables. It starts only when
+`REALTIME_OWNERSHIP_TRANSFERS_ENABLED` is enabled, after the broker grants it and the
+`REALTIME_AUTHORIZATION_ADVISORIES` stream lists its two advisory subjects
+(`$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.EVENTS.realtime-gateway__relay-organization-ownership-transferred`
+and the same with `MSG_TERMINATED`): the admission check requires that stream to name exactly the
+gating durables, so the subjects and the switch change together, and admission stays closed while
+they disagree. Enable it on every environment before organization-service accepts transfers of
+ownership.
+
 Task creation, archive, unarchive, trash and restore send `list.tasks-changed.v1` to the
 fact's list; an update with a different `previousListId` sends it to the former list. These
 notices have durables of their own, never shared with an authorization invalidation, so a notice

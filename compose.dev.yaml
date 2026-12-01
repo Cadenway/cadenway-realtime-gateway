@@ -40,7 +40,9 @@ services:
 
   # Creates the EVENTS stream once, with the settings of cadenway-ops
   # (compose/nats/ensure-streams.sh), then exits: the gateway may not create a stream and refuses
-  # to start without it. An existing stream is left as it is.
+  # to start without it. An existing stream is left as it is. The advisory stream must name exactly
+  # the admission-gating durables: REALTIME_OWNERSHIP_TRANSFERS_ENABLED of .env adds one, so delete
+  # REALTIME_AUTHORIZATION_ADVISORIES (or the nats-data volume) after switching it.
   nats-streams:
     image: natsio/nats-box:0.20.2-nonroot@sha256:d00bffed51ea1a29e58852698bde37020d306af55585882f88dbcf09dd86f5fe
     entrypoint: ['/bin/sh', '-c']
@@ -52,10 +54,14 @@ services:
         --dupe-window 2m --max-msgs=-1 --max-msgs-per-subject=-1 --max-msg-size=-1 >/dev/null ) &&
         ( nats stream info REALTIME_AUTHORIZATION_ADVISORIES >/dev/null 2>&1 ||
         ( subjects='';
-        for handler in relay-session-revoked relay-session-organization-changed relay-member-removed
+        handlers='relay-session-revoked relay-session-organization-changed relay-member-removed
         relay-member-role-changed relay-space-updated relay-space-access-changed
         relay-space-access-republished relay-space-deleted relay-list-access-changed
-        relay-list-deleted relay-task-trashed relay-task-purged relay-task-updated; do
+        relay-list-deleted relay-task-trashed relay-task-purged relay-task-updated';
+        if [ '${REALTIME_OWNERSHIP_TRANSFERS_ENABLED:-false}' = true ]; then
+          handlers="$$handlers relay-organization-ownership-transferred";
+        fi;
+        for handler in $$handlers; do
           for kind in MAX_DELIVERIES MSG_TERMINATED; do
             subject='$$JS.EVENT.ADVISORY.CONSUMER.'"$$kind"'.EVENTS.realtime-gateway__'"$$handler";
             subjects="$${subjects:+$$subjects,}$$subject";

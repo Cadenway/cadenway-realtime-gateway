@@ -89,6 +89,7 @@ describe('appConfigSchema', () => {
       TASK_SERVICE_URL: 'http://localhost:3013',
       REALTIME_PAGED_RECIPIENTS_ENABLED: false,
       REALTIME_STATUS_MESSAGE_RELAYS_ENABLED: false,
+      REALTIME_OWNERSHIP_TRANSFERS_ENABLED: false,
       NATS_URL: 'nats://localhost:4222',
       NATS_USER: 'realtime-gateway',
       NATS_PASSWORD: 'realtimegateway',
@@ -111,6 +112,14 @@ describe('appConfigSchema', () => {
       validEnvironment({ REALTIME_STATUS_MESSAGE_RELAYS_ENABLED: 'true' }),
     );
     expect(enabled.REALTIME_STATUS_MESSAGE_RELAYS_ENABLED).toBe(true);
+  });
+
+  it('applies ownership transfers only through their explicit switch', () => {
+    const enabled = loadConfig(
+      appConfigSchema,
+      validEnvironment({ REALTIME_OWNERSHIP_TRANSFERS_ENABLED: 'true' }),
+    );
+    expect(enabled.REALTIME_OWNERSHIP_TRANSFERS_ENABLED).toBe(true);
   });
 
   it('reads the broker of the gateway with the rules of the messaging package', () => {

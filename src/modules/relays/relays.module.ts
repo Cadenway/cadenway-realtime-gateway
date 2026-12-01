@@ -19,6 +19,10 @@ import { RelayConnectionsAdapter } from './infrastructure/adapters/connection/re
 import { IdentityEventsHandler } from './presentation/messaging/handlers/identity/identity-events.handler.js';
 import { NotificationEventsHandler } from './presentation/messaging/handlers/notification/notification-events.handler.js';
 import {
+  OrganizationEventsHandler,
+  organizationInvalidationHandlers,
+} from './presentation/messaging/handlers/organization/organization-events.handler.js';
+import {
   RelayEventsHandler,
   relayInvalidationHandlers,
 } from './presentation/messaging/handlers/relay/relay-events.handler.js';
@@ -111,14 +115,35 @@ const eventStream = 'EVENTS';
         ),
     },
     {
+      provide: OrganizationEventsHandler,
+      inject: [EventConsumers, ApplyRelayInvalidation, CONFIG],
+      useFactory: (
+        consumers: EventConsumers,
+        invalidation: ApplyRelayInvalidation,
+        config: AppConfig,
+      ): OrganizationEventsHandler =>
+        new OrganizationEventsHandler(
+          consumers,
+          invalidation,
+          config.REALTIME_OWNERSHIP_TRANSFERS_ENABLED,
+        ),
+    },
+    {
       provide: RelayBrokerReadiness,
-      inject: [MessagingConnection, EventConsumers, RealtimeAdmissionGates],
+      inject: [MessagingConnection, EventConsumers, RealtimeAdmissionGates, CONFIG],
       useFactory: (
         connection: MessagingConnection,
         consumers: EventConsumers,
         admission: RealtimeAdmissionGates,
+        config: AppConfig,
       ): RelayBrokerReadiness => {
-        const handlerNames = Object.values(relayInvalidationHandlers);
+        // An enabled ownership transfer durable gates admission like the role change durable.
+        const handlerNames: string[] = [
+          ...Object.values(relayInvalidationHandlers),
+          ...(config.REALTIME_OWNERSHIP_TRANSFERS_ENABLED
+            ? Object.values(organizationInvalidationHandlers)
+            : []),
+        ];
         const durableNames = handlerNames.map((name) => `realtime-gateway__${name}`);
         const readiness = new RelayBrokerReadiness(
           (listener) => connection.watchAvailability(listener),

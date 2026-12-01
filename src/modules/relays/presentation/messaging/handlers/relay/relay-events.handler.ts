@@ -65,8 +65,8 @@ export const listNoticeHandlers = {
   taskMoved: 'relay-task-moved-list',
 } as const;
 
-// Authorization markers must survive an extended Redis outage while JetStream keeps the fact.
-const invalidationRedelivery: EventRedelivery = {
+/** Authorization markers must survive an extended Redis outage while JetStream keeps the fact. */
+export const invalidationRedelivery: EventRedelivery = {
   delaysMs: [1_000, 5_000, 30_000, 120_000, 600_000, 1_800_000, 3_600_000],
   maxDeliveries: 32,
 };
