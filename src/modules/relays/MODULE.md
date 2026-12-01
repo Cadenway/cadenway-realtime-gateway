@@ -77,7 +77,11 @@ member connections of that organization receive it; guests do not. The handler r
 the generated realtime validator and never forwards the message text. Its durable,
 `relay-user-status-message-changed`, starts with `deliverPolicy: new` when first created and uses
 the default redelivery schedule. It starts only when `REALTIME_STATUS_MESSAGE_RELAYS_ENABLED` is
-enabled after the broker grants it and Organization serves the memberships route.
+enabled after the broker grants it and Organization serves the memberships route. Keep it off
+until every replica runs this build: the personal lookup reads only `account:<userId>`, which a
+previous-build replica does not join, so its sockets would miss the notice. The loss is volatile;
+clients read the message again on reconnect. Inbox and reminder lookups read both account index
+names during the same period (see the Connection module).
 
 ## Invariants
 

@@ -57,9 +57,17 @@ slot, and leaving frees one. An authorized request for a new selection at capaci
   handshake with the account of the redeemed ticket, finds the connections a personal notice
   names by account: inbox and reminder notices filter it to the fact's organization, status
   message notices read it in every organization. Socket.IO removes the entry on disconnect, and
-  every session or membership invalidation disconnects the affected sockets. Each socket also joins
-  `account:<organizationId>:<userId>`, read only by replicas of the previous build during a rolling
-  deployment. The task-key index is written only after a stable Task UUID
+  every session or membership invalidation disconnects the affected sockets.
+- Compatibility period for the account index: a replica of the previous build joins only
+  `account:<organizationId>:<userId>` and reads only that name. Each socket therefore also joins
+  it, and inbox and reminder lookups read both names and merge them by socket ID. The status
+  message lookup cannot enumerate the organization-scoped names without an organization, so it
+  misses sockets admitted by a previous-build replica; keep
+  `REALTIME_STATUS_MESSAGE_RELAYS_ENABLED` off until the rollout ends. Drop the
+  organization-scoped name, its join and its read once every replica runs a build that joins
+  `account:<userId>` and every socket admitted by an earlier build has closed, at the latest at
+  its Identity session deadline.
+- The task-key index is written only after a stable Task UUID
   has been authorized. Redis verifies the exact lease, epoch and room while publishing a short-lived
   handoff to its owning replica. Only that replica rechecks the lease and emits to its own socket.
   For tracked redeliveries it records the socket after emission, with a 24-hour retention; a failed

@@ -88,7 +88,26 @@ describe('ConnectionRecipients', () => {
     await expect(connections.readAccount(organization, selected.session.userId)).resolves.toEqual([
       selected,
     ]);
-    expect(transport.read).toHaveBeenCalledExactlyOnceWith(`account:${selected.session.userId}`);
+    expect(transport.read.mock.calls).toEqual([
+      [`account:${selected.session.userId}`],
+      [`account:${organization}:${selected.session.userId}`],
+    ]);
+  });
+
+  it('merges the previous build organization-scoped account index once per socket', async () => {
+    const { connections, transport } = fixture();
+    const current = recipient();
+    const legacyOnly = { ...current, socketId: 'legacy-only' };
+    transport.read.mockImplementation((room) =>
+      Promise.resolve(
+        room === `account:${current.session.userId}` ? [current] : [legacyOnly, current],
+      ),
+    );
+
+    await expect(connections.readAccount(organization, current.session.userId)).resolves.toEqual([
+      current,
+      legacyOnly,
+    ]);
   });
 
   it('finds the named account in every organization through the same account index', async () => {

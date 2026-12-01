@@ -46,6 +46,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { appConfigSchema, type AppConfig } from '../src/config/app-config.js';
 import { createRealtimeApplication } from '../src/realtime-application.js';
 import { ConnectionRecipients } from '../src/modules/connection/public/connection/connection-recipients.js';
+import { RealtimeGateway } from '../src/modules/connection/presentation/websocket/gateways/realtime/realtime.gateway.js';
 import { relayInvalidationHandlers } from '../src/modules/relays/presentation/messaging/handlers/relay/relay-events.handler.js';
 import {
   RealtimeUpstreams,
@@ -1572,6 +1573,41 @@ describe('realtime relay across two instances', () => {
     expect(received.otherTenant).toEqual([]);
     expect(received.hidden).toHaveLength(1);
   }, 40_000);
+
+  it('delivers an inbox notice to a socket indexed only under the previous build account name', async () => {
+    const recipientId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1c11';
+    const ticket = 'legacy-account-index'.padEnd(43, 'x');
+    upstream.issue(ticket, session(recipientId, organizationId), false);
+    const legacy = await connect(first.url, ticket);
+    // A replica of the previous build joined only `account:<organizationId>:<userId>`.
+    const server = first.app.get(RealtimeGateway).server;
+    await server?.sockets.sockets.get(legacy.id ?? '')?.leave(`account:${recipientId}`);
+    expect(server?.sockets.adapter.rooms.get(`account:${recipientId}`)).toBeUndefined();
+    expect(server?.sockets.adapter.rooms.get(`account:${organizationId}:${recipientId}`)).toEqual(
+      new Set([legacy.id]),
+    );
+    const packets: unknown[] = [];
+    legacy.on('change', (packet: { type?: string }) => {
+      if (packet.type === NOTIFICATION_CREATED_V1) packets.push(packet);
+    });
+
+    const created = await publisherContext
+      .get(EventPublisher)
+      .publish(notificationSchemas, NOTIFICATION_CREATED_V1, {
+        organizationId,
+        actor: { type: 'system', id: 'notification-service' },
+        version: 1,
+        notificationId: '019a7000-1a2b-7c3d-8e4f-5a6b7c8d9e21',
+        recipientId,
+        subject: null,
+        createdAt: '2026-11-08T10:45:00Z',
+      });
+    expect(await waitFor(() => Promise.resolve(packets.length), 1)).toBe(1);
+    expect(packets[0]).toMatchObject({ id: created.id, type: NOTIFICATION_CREATED_V1, data: {} });
+    await delay(300);
+    expect(packets).toHaveLength(1);
+    legacy.disconnect();
+  });
 
   it('relays a status message to the account everywhere and to colleagues of each organization, never to guests', async () => {
     const thirdOrganizationId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b98';
