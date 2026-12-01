@@ -38,13 +38,37 @@ export class ConnectionRecipients {
 
   /**
    * Reads the ready connections authenticated as one account in the producer's organization,
-   * through the private index joined at handshake. Sockets of another account are dropped.
+   * through the private account index joined at handshake. Sockets of another account are dropped.
+   * Sockets admitted by a replica of the previous build joined only the organization-scoped
+   * `account:<organizationId>:<userId>` name, so both names are read and merged by socket until
+   * every replica runs a build that joins `account:<userId>` and those sockets have closed.
    */
   public async readAccount(
     organizationId: string,
     userId: string,
   ): Promise<readonly ConnectionRecipient[]> {
-    const recipients = await this.readWithin(organizationId, `account:${organizationId}:${userId}`);
+    const indexes = await Promise.all([
+      this.readWithin(organizationId, `account:${userId}`),
+      this.readWithin(organizationId, `account:${organizationId}:${userId}`),
+    ]);
+    const recipients = new Map<string, ConnectionRecipient>();
+    for (const recipient of indexes.flat()) {
+      if (recipient.session.userId === userId && !recipients.has(recipient.socketId)) {
+        recipients.set(recipient.socketId, recipient);
+      }
+    }
+    return [...recipients.values()];
+  }
+
+  /**
+   * Reads the ready connections authenticated as one account in every organization, through the
+   * same private account index without its organization filter. The account is the one the
+   * redeemed ticket established at handshake; sockets of another account are dropped. The
+   * previous build's organization-scoped names cannot be enumerated without an organization, so
+   * sockets admitted by such a replica are not found here during a rolling deployment.
+   */
+  public async readAccountEverywhere(userId: string): Promise<readonly ConnectionRecipient[]> {
+    const recipients = await this.transport.read(`account:${userId}`);
     return recipients.filter(({ session }) => session.userId === userId);
   }
 
@@ -56,6 +80,14 @@ export class ConnectionRecipients {
   ): Promise<boolean> {
     signal?.throwIfAborted();
     return this.access.subject(recipient.session, subject, signal);
+  }
+
+  /** Streams the organization room's ready connections in bounded batches across replicas. */
+  public scanOrganization(
+    organizationId: string,
+    signal: AbortSignal,
+  ): AsyncIterable<readonly ConnectionRecipient[]> {
+    return this.scanWithin(organizationId, `org:${organizationId}`, signal);
   }
 
   /** Finds candidate recipients subscribed to a list in the organization. */

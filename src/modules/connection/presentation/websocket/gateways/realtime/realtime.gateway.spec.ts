@@ -426,7 +426,7 @@ describe('RealtimeGateway', () => {
     );
   });
 
-  it('joins the private account index for the authenticated organization and user', async () => {
+  it('joins the private account index of the authenticated user and its rollout alias', async () => {
     const adapters = adapterFixtures();
     const client = await connectClient(adapters);
     const ready = hello(client);
@@ -434,6 +434,9 @@ describe('RealtimeGateway', () => {
     await ready;
 
     const server = app?.get(RealtimeGateway).server;
+    expect(server?.sockets.adapter.rooms.get(`account:${adapters.session.userId}`)).toEqual(
+      new Set([client.id]),
+    );
     expect(
       server?.sockets.adapter.rooms.get(`account:${organizationId}:${adapters.session.userId}`),
     ).toEqual(new Set([client.id]));

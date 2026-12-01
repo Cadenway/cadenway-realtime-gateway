@@ -3,11 +3,11 @@ export interface PersonalNotice {
   // #region Properties
   /** Original producer identity and aggregate version for client deduplication. */
   readonly id: string;
-  readonly type: 'notification.created.v1' | 'reminder.due.v1';
+  readonly type: 'notification.created.v1' | 'reminder.due.v1' | 'user.status-message-changed.v1';
   readonly at: string;
   readonly version: number;
 
-  /** Empty for an inbox invalidation; the reminder and task IDs for a due reminder. */
+  /** Empty for an inbox or status message invalidation; the reminder and task IDs for a reminder. */
   readonly data: Record<string, never> | { readonly reminderId: string; readonly taskId: string };
   // #endregion
 }

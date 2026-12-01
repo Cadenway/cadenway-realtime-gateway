@@ -1,4 +1,4 @@
-import { generateKeyPairSync, randomBytes } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -17,6 +17,7 @@ import {
   TASK_CREATED_V1,
   TASK_STATUS_CHANGED_V1,
   TASK_UPDATED_V1,
+  USER_STATUS_MESSAGE_CHANGED_V1,
 } from '@cadenway/contracts/events/realtime-gateway';
 import {
   NOTIFICATION_CREATED_V1,
@@ -45,6 +46,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { appConfigSchema, type AppConfig } from '../src/config/app-config.js';
 import { createRealtimeApplication } from '../src/realtime-application.js';
 import { ConnectionRecipients } from '../src/modules/connection/public/connection/connection-recipients.js';
+import { RealtimeGateway } from '../src/modules/connection/presentation/websocket/gateways/realtime/realtime.gateway.js';
 import { relayInvalidationHandlers } from '../src/modules/relays/presentation/messaging/handlers/relay/relay-events.handler.js';
 import {
   RealtimeUpstreams,
@@ -881,6 +883,7 @@ describe('realtime relay across two instances', () => {
     env.TASK_SERVICE_URL = upstream.url;
     env.REALTIME_GIT_RELAYS_ENABLED = 'true';
     env.REALTIME_PERSONAL_NOTICES_ENABLED = 'true';
+    env.REALTIME_STATUS_MESSAGE_RELAYS_ENABLED = 'true';
     env.REALTIME_PAGED_RECIPIENTS_ENABLED = 'true';
     for (const [name, value] of Object.entries(env)) vi.stubEnv(name, value);
     config = loadConfig(appConfigSchema);
@@ -1570,6 +1573,186 @@ describe('realtime relay across two instances', () => {
     expect(received.otherTenant).toEqual([]);
     expect(received.hidden).toHaveLength(1);
   }, 40_000);
+
+  it('delivers an inbox notice to a socket indexed only under the previous build account name', async () => {
+    const recipientId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1c11';
+    const ticket = 'legacy-account-index'.padEnd(43, 'x');
+    upstream.issue(ticket, session(recipientId, organizationId), false);
+    const legacy = await connect(first.url, ticket);
+    // A replica of the previous build joined only `account:<organizationId>:<userId>`.
+    const server = first.app.get(RealtimeGateway).server;
+    await server?.sockets.sockets.get(legacy.id ?? '')?.leave(`account:${recipientId}`);
+    expect(server?.sockets.adapter.rooms.get(`account:${recipientId}`)).toBeUndefined();
+    expect(server?.sockets.adapter.rooms.get(`account:${organizationId}:${recipientId}`)).toEqual(
+      new Set([legacy.id]),
+    );
+    const packets: unknown[] = [];
+    legacy.on('change', (packet: { type?: string }) => {
+      if (packet.type === NOTIFICATION_CREATED_V1) packets.push(packet);
+    });
+
+    const created = await publisherContext
+      .get(EventPublisher)
+      .publish(notificationSchemas, NOTIFICATION_CREATED_V1, {
+        organizationId,
+        actor: { type: 'system', id: 'notification-service' },
+        version: 1,
+        notificationId: '019a7000-1a2b-7c3d-8e4f-5a6b7c8d9e21',
+        recipientId,
+        subject: null,
+        createdAt: '2026-11-08T10:45:00Z',
+      });
+    expect(await waitFor(() => Promise.resolve(packets.length), 1)).toBe(1);
+    expect(packets[0]).toMatchObject({ id: created.id, type: NOTIFICATION_CREATED_V1, data: {} });
+    await delay(300);
+    expect(packets).toHaveLength(1);
+    legacy.disconnect();
+  });
+
+  it('relays a status message to the account everywhere and to colleagues of each organization, never to guests', async () => {
+    const thirdOrganizationId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b98';
+    const accountId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1c01';
+    const accountMemberInFirst = '019a5f3d-1a2b-7c3d-8e4f-5a6b7c8d9c01';
+    const accountMemberInOther = '019a5f3d-1a2b-7c3d-8e4f-5a6b7c8d9c02';
+    const participant = (
+      userId: string,
+      organization: string,
+      memberId: string,
+      role: TestSession['role'],
+    ): TestSession => ({
+      ...session(userId, organization),
+      memberId,
+      sessionId: memberId,
+      role,
+    });
+    const people = {
+      ownInFirst: participant(accountId, organizationId, accountMemberInFirst, 'member'),
+      ownGuestInOther: participant(accountId, otherOrganizationId, accountMemberInOther, 'guest'),
+      adminInFirst: participant(
+        '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1c02',
+        organizationId,
+        '019a5f3d-1a2b-7c3d-8e4f-5a6b7c8d9c03',
+        'admin',
+      ),
+      guestInFirst: participant(
+        '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1c03',
+        organizationId,
+        '019a5f3d-1a2b-7c3d-8e4f-5a6b7c8d9c04',
+        'guest',
+      ),
+      ownerInOther: participant(
+        '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1c04',
+        otherOrganizationId,
+        '019a5f3d-1a2b-7c3d-8e4f-5a6b7c8d9c05',
+        'owner',
+      ),
+      memberOfThird: participant(
+        '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1c05',
+        thirdOrganizationId,
+        '019a5f3d-1a2b-7c3d-8e4f-5a6b7c8d9c06',
+        'member',
+      ),
+    };
+    const sockets = Object.fromEntries(
+      await Promise.all(
+        Object.entries(people).map(async ([name, person], index) => {
+          const ticket = `status-message-${String(index)}`.padEnd(43, 'x');
+          upstream.issue(ticket, person, false);
+          return [name, await connect(index % 2 === 0 ? first.url : second.url, ticket)] as const;
+        }),
+      ),
+    ) as Record<keyof typeof people, Socket>;
+    const received = Object.fromEntries(
+      Object.entries(sockets).map(([name, socket]) => {
+        const packets: { id: string; type: string; data: unknown }[] = [];
+        socket.on('change', (packet: { id: string; type: string; data: unknown }) => {
+          if (packet.type.includes('status-message-changed')) packets.push(packet);
+        });
+        return [name, packets];
+      }),
+    ) as Record<keyof typeof people, { id: string; type: string; data: unknown }[]>;
+    const noticeId = (organization: string, factId: string): string => {
+      const hash = createHash('sha1')
+        .update(Buffer.from('6ba7b8119dad11d180b400c04fd430c8', 'hex'))
+        .update(`urn:cadenway:member.status-message-changed.v1:${organization}:${factId}`)
+        .digest();
+      hash[6] = ((hash[6] ?? 0) & 0x0f) | 0x50;
+      hash[8] = ((hash[8] ?? 0) & 0x3f) | 0x80;
+      const hex = hash.subarray(0, 16).toString('hex');
+      return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+    };
+    const publisher = publisherContext.get(EventPublisher);
+    const publish = (version: number) =>
+      publisher.publish(eventSchemas, USER_STATUS_MESSAGE_CHANGED_V1, {
+        organizationId: null,
+        actor: { type: 'user', id: accountId },
+        version,
+        userId: accountId,
+        statusMessage: {
+          icon: 'users',
+          text: 'In a meeting',
+          clearAfter: '1-hour',
+          clearsAt: '2026-11-24T10:00:00Z',
+        },
+      });
+
+    const set = await publish(4);
+    expect(await waitFor(() => Promise.resolve(received.ownerInOther.length), 1)).toBe(1);
+    expect(await waitFor(() => Promise.resolve(received.ownInFirst.length), 2)).toBe(2);
+    expect(await waitFor(() => Promise.resolve(received.adminInFirst.length), 1)).toBe(1);
+    expect(await waitFor(() => Promise.resolve(received.ownGuestInOther.length), 1)).toBe(1);
+    const personal = {
+      id: set.id,
+      type: 'user.status-message-changed.v1',
+      at: expect.any(String) as unknown,
+      version: 4,
+      data: {},
+    };
+    const inFirst = {
+      id: noticeId(organizationId, set.id),
+      type: 'member.status-message-changed.v1',
+      at: expect.any(String) as unknown,
+      version: 4,
+      data: { memberId: accountMemberInFirst },
+    };
+    expect(received.ownInFirst).toEqual(expect.arrayContaining([personal, inFirst]));
+    expect(received.ownGuestInOther).toEqual([personal]);
+    expect(received.adminInFirst).toEqual([inFirst]);
+    expect(received.ownerInOther).toEqual([
+      {
+        ...inFirst,
+        id: noticeId(otherOrganizationId, set.id),
+        data: { memberId: accountMemberInOther },
+      },
+    ]);
+    await delay(300);
+    expect(received.guestInFirst).toEqual([]);
+    expect(received.memberOfThird).toEqual([]);
+    expect(received.ownInFirst).toHaveLength(2);
+    expect(received.adminInFirst).toHaveLength(1);
+
+    // An unavailable membership lookup leaves the fact for broker redelivery.
+    upstream.setMembershipsAvailable(false);
+    const lookupsBefore = upstream.membershipLookups;
+    const cleared = await publish(5);
+    await vi.waitFor(
+      () => {
+        expect(upstream.membershipLookups).toBeGreaterThan(lookupsBefore);
+      },
+      { timeout: 10_000, interval: 50 },
+    );
+    upstream.setMembershipsAvailable(true);
+    expect(await waitFor(() => Promise.resolve(received.ownerInOther.length), 2)).toBe(2);
+    expect(received.ownerInOther[1]).toMatchObject({
+      id: noticeId(otherOrganizationId, cleared.id),
+      data: { memberId: accountMemberInOther },
+    });
+    expect(await waitFor(() => Promise.resolve(received.adminInFirst.length), 2)).toBe(2);
+    expect(received.adminInFirst[1]).toMatchObject({ id: noticeId(organizationId, cleared.id) });
+    expect(received.guestInFirst).toEqual([]);
+    expect(received.memberOfThird).toEqual([]);
+    for (const socket of Object.values(sockets)) socket.disconnect();
+  }, 60_000);
 
   it('answers a presence snapshot of the caller organization only', async () => {
     const watcherId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b61';

@@ -2,6 +2,8 @@ import { CONFIG } from '@cadenway/nest-common';
 import { EventConsumers, MessagingConnection } from '@cadenway/nest-messaging';
 import { Module } from '@nestjs/common';
 
+import { RealtimeClientsModule } from '../../clients/clients.module.js';
+import { RealtimeOrganizationClient } from '../../clients/realtime-organization.client.js';
 import type { AppConfig } from '../../config/app-config.js';
 import { RelayBrokerReadiness } from '../../infrastructure/nats/relay-broker-readiness.js';
 import { RealtimeAdmissionGates } from '../../infrastructure/redis/realtime-admission-gates.js';
@@ -11,8 +13,10 @@ import { ConnectionRecipients } from '../connection/public/connection/connection
 import { ApplyRelayInvalidation } from './application/use-cases/commands/relay/apply-relay-invalidation/apply-relay-invalidation.use-case.js';
 import { RelayListTasks } from './application/use-cases/commands/relay/relay-list-tasks/relay-list-tasks.use-case.js';
 import { RelayPersonalNotice } from './application/use-cases/commands/relay/relay-personal-notice/relay-personal-notice.use-case.js';
+import { RelayStatusMessage } from './application/use-cases/commands/relay/relay-status-message/relay-status-message.use-case.js';
 import { RelayTaskChange } from './application/use-cases/commands/relay/relay-task-change/relay-task-change.use-case.js';
 import { RelayConnectionsAdapter } from './infrastructure/adapters/connection/relay/relay-connections.adapter.js';
+import { IdentityEventsHandler } from './presentation/messaging/handlers/identity/identity-events.handler.js';
 import { NotificationEventsHandler } from './presentation/messaging/handlers/notification/notification-events.handler.js';
 import {
   RelayEventsHandler,
@@ -24,7 +28,7 @@ const eventStream = 'EVENTS';
 
 /** Wires validated broker facts to current authorization and targeted socket delivery. */
 @Module({
-  imports: [RedisModule, ConnectionModule],
+  imports: [RedisModule, ConnectionModule, RealtimeClientsModule],
   providers: [
     {
       provide: RelayConnectionsAdapter,
@@ -83,6 +87,28 @@ const eventStream = 'EVENTS';
         config: AppConfig,
       ): NotificationEventsHandler =>
         new NotificationEventsHandler(consumers, notices, config.REALTIME_PERSONAL_NOTICES_ENABLED),
+    },
+    {
+      provide: RelayStatusMessage,
+      inject: [RelayConnectionsAdapter, RealtimeOrganizationClient],
+      useFactory: (
+        connections: RelayConnectionsAdapter,
+        organization: RealtimeOrganizationClient,
+      ): RelayStatusMessage => new RelayStatusMessage(connections, organization),
+    },
+    {
+      provide: IdentityEventsHandler,
+      inject: [EventConsumers, RelayStatusMessage, CONFIG],
+      useFactory: (
+        consumers: EventConsumers,
+        statusMessages: RelayStatusMessage,
+        config: AppConfig,
+      ): IdentityEventsHandler =>
+        new IdentityEventsHandler(
+          consumers,
+          statusMessages,
+          config.REALTIME_STATUS_MESSAGE_RELAYS_ENABLED,
+        ),
     },
     {
       provide: RelayBrokerReadiness,

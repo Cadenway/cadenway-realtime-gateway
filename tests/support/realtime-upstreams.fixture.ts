@@ -17,7 +17,7 @@ export interface TestSession {
   readonly userId: string;
   readonly organizationId: string;
   readonly memberId: string;
-  readonly role: 'member';
+  readonly role: 'owner' | 'admin' | 'member' | 'guest';
   readonly sessionExpiresAt: string;
   readonly samlSourceMembership?: { readonly organizationId: string; readonly memberId: string };
 }
@@ -26,9 +26,16 @@ export interface TestSession {
 export class RealtimeUpstreams {
   // #region Properties
   private readonly tickets = new Map<string, TestSession>();
-  private readonly memberships = new Map<string, string>();
+  private readonly memberships = new Map<
+    string,
+    { readonly memberId: string; readonly role: TestSession['role'] }
+  >();
   private readonly allowed = new Set<string>();
   private readonly requests: string[] = [];
+  private membershipsAvailable = true;
+
+  /** Account membership pages the gateway requested, available or not. */
+  public membershipLookups = 0;
   private held?: { userId: string; entered: () => void; released: Promise<void> };
   private server?: Server;
 
@@ -78,10 +85,16 @@ export class RealtimeUpstreams {
   /** Adds one credential and optionally permits the session to see the sample task. */
   public issue(token: string, session: TestSession, canRead: boolean): void {
     this.tickets.set(token, session);
-    this.memberships.set(`${session.organizationId}:${session.userId}`, session.memberId);
+    this.memberships.set(`${session.organizationId}:${session.userId}`, {
+      memberId: session.memberId,
+      role: session.role,
+    });
     const source = session.samlSourceMembership;
     if (source !== undefined) {
-      this.memberships.set(`${source.organizationId}:${session.userId}`, source.memberId);
+      this.memberships.set(`${source.organizationId}:${session.userId}`, {
+        memberId: source.memberId,
+        role: session.role,
+      });
     }
     if (canRead) this.allowed.add(session.userId);
   }
@@ -93,6 +106,11 @@ export class RealtimeUpstreams {
 
   public revokeMembership(organization: string, userId: string): void {
     this.memberships.delete(`${organization}:${userId}`);
+  }
+
+  /** Makes the account memberships route answer 503 until it is made available again. */
+  public setMembershipsAvailable(available: boolean): void {
+    this.membershipsAvailable = available;
   }
 
   /** Suspends one user's next Task proof until the test releases the owning request. */
@@ -172,12 +190,45 @@ export class RealtimeUpstreams {
           send(403, {});
           return;
         }
-        const memberId = this.memberships.get(`${principal.organizationId}:${principal.actor.id}`);
-        if (memberId === undefined) {
+        const membership = this.memberships.get(
+          `${principal.organizationId}:${principal.actor.id}`,
+        );
+        if (membership === undefined) {
           send(404, {});
           return;
         }
-        send(200, { memberId, role: 'member', version: 1 });
+        send(200, { ...membership, version: 1 });
+        return;
+      }
+      const accountMemberships =
+        /^\/internal\/v1\/users\/([0-9a-f-]{36})\/memberships(\?.*)?$/u.exec(request.url ?? '');
+      if (accountMemberships !== null) {
+        const principal = await this.organization.verify(auth.slice(7));
+        if (
+          principal.actor.type !== 'system' ||
+          principal.actor.id !== 'realtime-gateway' ||
+          principal.organizationId !== null
+        ) {
+          send(403, {});
+          return;
+        }
+        this.membershipLookups += 1;
+        if (!this.membershipsAvailable) {
+          send(503, {});
+          return;
+        }
+        // One membership per page exercises the gateway's cursor handling.
+        const [, userId] = accountMemberships;
+        const query = new URLSearchParams(accountMemberships[2]?.slice(1) ?? '');
+        const items = [...this.memberships]
+          .filter(([key]) => key.endsWith(`:${userId ?? ''}`))
+          .map(([key, { memberId }]) => ({ organizationId: key.split(':')[0] ?? '', memberId }))
+          .sort((left, right) => left.organizationId.localeCompare(right.organizationId));
+        const offset = Number(query.get('cursor') ?? '0');
+        send(200, {
+          items: items.slice(offset, offset + 1),
+          nextCursor: offset + 1 < items.length ? String(offset + 1) : null,
+        });
         return;
       }
       const principal = await this.task.verify(auth.slice(7));

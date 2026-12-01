@@ -15,6 +15,8 @@ This is the target protocol. Confirm event names and payloads against the instal
 | `reminder.due` | the member's personal room | `{ reminderId, taskId }` |
 | `git.*` | `task:<id>` | `{ taskId, link }` |
 | `user.status-changed` | `org:<id>` | `{ member, status }` |
+| `user.status-message-changed` | the account's personal room in every organization | `{}` |
+| `user.status-message-changed` | `org:<id>` of each organization of the account, guests excluded, as `member.status-message-changed` | `{ memberId }` |
 
 Private spaces: a member who is not part of the space never receives its task events, even in the
 organization room.

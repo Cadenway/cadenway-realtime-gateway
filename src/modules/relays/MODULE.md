@@ -3,7 +3,8 @@
 ## Purpose
 
 Consumes the facts declared by the installed realtime contract and sends bounded,
-recipient-authorized task and comment invalidations. Connection owns socket sessions and rooms.
+recipient-authorized task, comment, personal and status message invalidations. Connection owns
+socket sessions and rooms.
 
 ## Public entry points
 
@@ -62,6 +63,26 @@ validators of the installed contracts. The realtime contract declares these subs
 The two durables, `relay-notification-created` and `relay-reminder-due`,
 start only when `REALTIME_PERSONAL_NOTICES_ENABLED` is enabled after the broker grants them.
 
+Identity's `user.status-message-changed.v1`, a fact about an account outside any organization
+(`organizationId: null`), produces two notices. Each ready connection authenticated as the fact's
+`userId`, in every organization and whatever its role, receives `user.status-message-changed.v1`
+through its own `member:<memberId>` room, with the producer ID, time and version and empty data.
+Then the relay pages Organization's `GET /internal/v1/users/{userId}/memberships`, signed as the
+system actor `realtime-gateway` without an organization, and sends to `org:<organizationId>` of
+each listed organization `member.status-message-changed.v1` with only `{ memberId }`, the account's
+membership there. Its ID is the UUID v5 of
+`urn:cadenway:member.status-message-changed.v1:<organizationId>:<fact id>` in the URL namespace,
+so it is stable across redeliveries and differs from the personal notice. Only owner, admin and
+member connections of that organization receive it; guests do not. The handler reads the fact with
+the generated realtime validator and never forwards the message text. Its durable,
+`relay-user-status-message-changed`, starts with `deliverPolicy: new` when first created and uses
+the default redelivery schedule. It starts only when `REALTIME_STATUS_MESSAGE_RELAYS_ENABLED` is
+enabled after the broker grants it and Organization serves the memberships route. Keep it off
+until every replica runs this build: the personal lookup reads only `account:<userId>`, which a
+previous-build replica does not join, so its sockets would miss the notice. The loss is volatile;
+clients read the message again on reconnect. Inbox and reminder lookups read both account index
+names during the same period (see the Connection module).
+
 ## Invariants
 
 - A personal notice reaches only the ready connections authenticated as the fact's account in the
@@ -72,6 +93,15 @@ start only when `REALTIME_PERSONAL_NOTICES_ENABLED` is enabled after the broker 
   membership withholds the notice; an unavailable decision fails the attempt for broker
   redelivery. A publication refused because the visibility epoch moved is authorized again at the
   new fence, up to three times before the attempt fails for redelivery.
+
+- A status message notice reaches the account's connections only through the account index
+  joined at handshake from the redeemed ticket, never from a client-sent ID, and an organization
+  notice reaches only the owner, admin and member connections of the organization it names. Each
+  delivery captures the session, membership and visibility fence first and Redis checks it at
+  publication; a moved fence is captured again up to three times before the attempt fails. No
+  ready connection completes the fact. An unavailable connection lookup, membership page, room
+  page or fence check fails the attempt for broker redelivery; receivers ignore a repeated notice
+  by its version. A membership cursor that repeats fails the attempt instead of looping.
 
 - Each candidate socket is scoped to the producer organization and checked against a live session,
   a current Task visibility proof, matching task placement and an unchanged Redis fence.
