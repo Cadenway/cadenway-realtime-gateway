@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
 import { loadConfig } from '@cadenway/nest-common';
-import { EventPublisher, MessagingModule } from '@cadenway/nest-messaging';
+import { EventConsumers, EventPublisher, MessagingModule } from '@cadenway/nest-messaging';
 import {
   COMMENT_CREATED_V1,
   eventSchemas,
@@ -554,6 +554,28 @@ describe('realtime gateway start-up', () => {
     });
   });
 
+  it('keeps admission closed on a replica whose gating durable the latch does not cover', async () => {
+    // This broker's latch predates the ownership transfer durable: a replica that enables it
+    // must not admit, while the replica without it keeps admitting.
+    vi.stubEnv('REALTIME_OWNERSHIP_TRANSFERS_ENABLED', 'true');
+    const extra = await startApplication(loadConfig(appConfigSchema), []).finally(() => {
+      vi.stubEnv('REALTIME_OWNERSHIP_TRANSFERS_ENABLED', 'false');
+    });
+    try {
+      await delay(5_000);
+      const response = await request(extra.app.getHttpServer()).get('/health/ready');
+      expect(response.status).toBe(503);
+      expect(response.body).toMatchObject({
+        details: { 'realtime-admission': { status: 'down' } },
+      });
+      const refused = await handshake(extra.url, ALLOWED_ORIGIN);
+      expect(refused.connected).toBe(false);
+      expect((await request(server).get('/health/ready')).status).toBe(200);
+    } finally {
+      await extra.app.close();
+    }
+  }, 30_000);
+
   it('connects to NATS as its own user and receives its replies under its own inbox prefix', async () => {
     const gateway: BrokerConnection | undefined = (await brokerConnections()).find(
       (connection: BrokerConnection) => connection.name === 'realtime-gateway',
@@ -923,7 +945,11 @@ describe('realtime relay across two instances', () => {
     cleanup.push(() => publisherContext.close());
     first = await startApplication(config, []);
     cleanup.push(() => first.app.close());
-    second = await startApplication(config, []);
+    // A rolling deploy: the second replica runs without the ownership transfer durable, against the
+    // same latch, which covers the gating durables of both. `ConfigModule` reads the environment.
+    vi.stubEnv('REALTIME_OWNERSHIP_TRANSFERS_ENABLED', 'false');
+    second = await startApplication(loadConfig(appConfigSchema), []);
+    vi.stubEnv('REALTIME_OWNERSHIP_TRANSFERS_ENABLED', 'true');
     cleanup.push(() => second.app.close());
     await waitFor(
       async () => (await request(first.app.getHttpServer() as App).get('/health/ready')).status,
@@ -942,6 +968,26 @@ describe('realtime relay across two instances', () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+
+  it('admits on a replica with and one without the ownership durable against one superset latch', async () => {
+    const consumers = async (app: NestExpressApplication): Promise<boolean> =>
+      app.get(EventConsumers).areCaughtUp([organizationInvalidationHandlers.ownershipTransferred]);
+    expect(await consumers(first.app)).toBe(true);
+    expect(await consumers(second.app)).toBe(false);
+    for (const { app } of [first, second]) {
+      const response = await request(app.getHttpServer()).get('/health/ready');
+      expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({
+        details: { 'realtime-admission': { status: 'up' } },
+      });
+    }
+    const latch = await (
+      await jetstreamManager(admin)
+    ).streams.info('REALTIME_AUTHORIZATION_ADVISORIES');
+    expect(latch.config.subjects).toContain(
+      `$JS.EVENT.ADVISORY.CONSUMER.MSG_TERMINATED.EVENTS.realtime-gateway__${organizationInvalidationHandlers.ownershipTransferred}`,
+    );
   });
 
   it('delivers a list membership notice across instances only to an authorized list subscriber', async () => {

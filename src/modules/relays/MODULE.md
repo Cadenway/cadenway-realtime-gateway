@@ -47,13 +47,18 @@ channel yet, and the organization-service contract plans to add it there with th
 Its durable, `relay-organization-ownership-transferred`, reads the whole retained history like
 `relay-member-role-changed`, uses the extended invalidation redelivery schedule and, once
 enabled, gates admission with the other authorization invalidation durables. It starts only when
-`REALTIME_OWNERSHIP_TRANSFERS_ENABLED` is enabled, after the broker grants it and the
-`REALTIME_AUTHORIZATION_ADVISORIES` stream lists its two advisory subjects
-(`$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.EVENTS.realtime-gateway__relay-organization-ownership-transferred`
-and the same with `MSG_TERMINATED`): the admission check requires that stream to name exactly the
-gating durables, so the subjects and the switch change together, and admission stays closed while
-they disagree. Enable it on every environment before organization-service accepts transfers of
-ownership.
+`REALTIME_OWNERSHIP_TRANSFERS_ENABLED` is enabled. Roll it out in two steps:
+
+1. Grant the durable to the realtime identity and add its two advisory subjects to the
+   `REALTIME_AUTHORIZATION_ADVISORIES` latch:
+   `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.EVENTS.realtime-gateway__relay-organization-ownership-transferred`
+   and the same with `MSG_TERMINATED`. Replicas without the durable keep admitting: each replica
+   requires the latch to cover the subjects of its own gating durables and tolerates others
+   (`subjectMatch: 'covers'`).
+2. Enable the switch. A replica with the durable keeps admission closed while the latch lacks its
+   subjects.
+
+Enable it on every environment before organization-service accepts transfers of ownership.
 
 Task creation, archive, unarchive, trash and restore send `list.tasks-changed.v1` to the
 fact's list; an update with a different `previousListId` sends it to the former list. These
@@ -143,7 +148,8 @@ names during the same period (see the Connection module).
   hidden task content enters a broad organization room.
 - The socket admission gate closes on broker or consumer unavailability. It reopens after the
   current broker connection confirms that the authorization invalidation durables have caught up
-  and the persistent advisory stream is empty. Each replica checks the stream continuously and
+  and the persistent advisory stream, which must capture the terminal advisories of at least those
+  durables, is empty. Each replica checks the stream continuously and
   closes existing transports if the stream is unavailable, has a terminal advisory, or the last
   successful probe is stale. The advisory remains until an operator reconciles the authorities.
 - Each relay processes at most eight recipient checks concurrently. Within each delivery batch,

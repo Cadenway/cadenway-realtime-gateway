@@ -137,7 +137,8 @@ const eventStream = 'EVENTS';
         admission: RealtimeAdmissionGates,
         config: AppConfig,
       ): RelayBrokerReadiness => {
-        // An enabled ownership transfer durable gates admission like the role change durable.
+        // An enabled ownership transfer durable gates admission like the role change durable. The
+        // latch must cover the advisory subjects of every gating durable of this replica.
         const handlerNames: string[] = [
           ...Object.values(relayInvalidationHandlers),
           ...(config.REALTIME_OWNERSHIP_TRANSFERS_ENABLED
@@ -154,6 +155,9 @@ const eventStream = 'EVENTS';
               eventStream,
               durableNames,
               signal,
+              // The shared latch may also capture durables this replica does not gate on, so
+              // replicas with and without a flagged durable admit during a rolling deploy.
+              { subjectMatch: 'covers' },
             ),
         );
         admission.track(
