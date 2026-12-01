@@ -76,8 +76,8 @@ durable. They use the extended invalidation redelivery schedule (32 deliveries w
 one hour). From the second delivery of a fact on, Connection records each socket served in a
 Redis set per notice, kept 24 hours, so a later redelivery skips completed handoffs; a first
 delivery records nothing, so the sets exist only for retried facts. Sockets served again (by the
-first redelivery, or after the 24 hours) are deduplicated by clients through the notice id. Recording follows emission on the owning replica and is best-effort; browser transport remains
-volatile. List decisions are shared per session, session version, role and visibility fence within a fact, while each
+first redelivery, or after the 24 hours) are deduplicated by clients through the notice id. Recording follows emission on the owning replica and is best-effort; the owning replica emits in
+order and disconnects a socket that falls too far behind (see the Connection module). List decisions are shared per session, session version, role and visibility fence within a fact, while each
 socket retains its own fence through delivery. A failed handoff stops when the fence is absent or
 unchanged and retries authorization only when it moved.
 
@@ -167,5 +167,6 @@ the task subscription so the next join records its current placement. Task's cur
 still match the producer's space and list before a relay is delivered.
 With paged discovery enabled, each replica returns one bounded page of ready recipients to Connection.
 The relay processes a page before requesting the next, so a large room cannot require one full-cluster
-socket snapshot per notice. A missing page or invalid acknowledgement fails the broker attempt. Browser notifications
-are volatile, and clients must refresh affected resources through the API after lost notifications.
+socket snapshot per notice. A missing page or invalid acknowledgement fails the broker attempt. Notices are not
+replayed after a disconnection, and clients must refresh affected resources through the API after
+they reconnect.

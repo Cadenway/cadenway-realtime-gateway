@@ -60,6 +60,8 @@ const handoffSchema = z.strictObject({
 // The wire envelope adds only its computed deadline and nesting above the publisher's lease bound.
 const maximumHandoffWireBytes = 8_256;
 const presenceDeliveryMs = 5_000;
+// Packets a socket may queue while its transport is still writing; beyond, it must resynchronize.
+const maximumQueuedPackets = 64;
 
 function isInLocalRoom(socket: Socket, room: RealtimeRoom): boolean {
   return socket.connected && socket.rooms.has(room);
@@ -79,6 +81,9 @@ export class SocketIoRecipients implements RecipientTransport {
     const after = recipientCursorSchema.safeParse(cursor);
     respond(room.success && after.success ? this.localPage(room.data, after.data) : null);
   };
+
+  /** Packets each local socket queued since its transport last drained. */
+  private readonly queuedWhileBusy = new WeakMap<Socket, number>();
   // #endregion
 
   // #region Constructor
@@ -279,10 +284,34 @@ export class SocketIoRecipients implements RecipientTransport {
       isInLocalRoom(socket, room) &&
       Date.now() < Math.min(deadline, session.expiresAt)
     ) {
-      socket.volatile.emit('change', packet);
-      return true;
+      return this.emitQueued(socket, packet);
     }
     return false;
+  }
+
+  /**
+   * Emits in order even while the transport still writes an earlier packet. A volatile emit is
+   * discarded in that window, which silently lost the second of two notices sent back to back to
+   * one socket. Packets queued while the transport is busy are bounded: a client that falls
+   * further behind is disconnected, so it reconnects and refetches instead of missing a change.
+   */
+  private emitQueued(socket: Socket, packet: unknown): boolean {
+    if (!socket.conn.transport.writable) {
+      const queued = (this.queuedWhileBusy.get(socket) ?? 0) + 1;
+      if (queued > maximumQueuedPackets) {
+        this.queuedWhileBusy.delete(socket);
+        socket.disconnect(true);
+        return false;
+      }
+      if (queued === 1) {
+        socket.conn.once('drain', () => {
+          this.queuedWhileBusy.delete(socket);
+        });
+      }
+      this.queuedWhileBusy.set(socket, queued);
+    }
+    socket.emit('change', packet);
+    return true;
   }
 
   private readySession(socket: Socket): RealtimeSession | null {

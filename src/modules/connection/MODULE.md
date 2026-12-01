@@ -70,7 +70,10 @@ slot, and leaving frees one. An authorized request for a new selection at capaci
 - The task-key index is written only after a stable Task UUID
   has been authorized. Redis verifies the exact lease, epoch and room while publishing a short-lived
   handoff to its owning replica. Only that replica rechecks the lease and emits to its own socket.
-  For tracked redeliveries it records the socket after emission, with a 24-hour retention; a failed
+  The emission is ordered, not volatile: a packet that arrives while the transport still writes
+  the previous one waits for it, so two notices sent back to back both arrive. A socket that
+  queues more than 64 packets before its transport drains is disconnected, so the client
+  reconnects and refetches instead of missing changes. For tracked redeliveries it records the socket after emission, with a 24-hour retention; a failed
   recording is ignored and may cause a duplicate on a later redelivery.
 - Task, list and organization-room notices use a private Socket.IO server event to read at most
   32 ready recipients per replica at a time after `REALTIME_PAGED_RECIPIENTS_ENABLED=true`. The coordinator advances a shared cursor only past the socket IDs covered
