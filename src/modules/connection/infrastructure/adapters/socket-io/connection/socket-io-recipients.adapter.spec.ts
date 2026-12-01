@@ -202,17 +202,16 @@ describe('owning socket replica', () => {
     expect(other.emit).not.toHaveBeenCalled();
   });
 
-  it('queues notices while the transport writes and emits them in order once it drains', async () => {
+  it('returns once a notice is queued and emits queued notices in order once writable', async () => {
     const target = socket('socket');
     const { receiver } = replica([target]);
 
     await receiver.receive(handoff(target.id));
     target.conn.transport.writable = false;
-    const queued = [
-      receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'git.links-changed.v1' })),
-      receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'comment.created.v1' })),
-    ];
-    await turn();
+    await receiver.receive(
+      handoff(target.id, Date.now() + 5_000, { type: 'git.links-changed.v1' }),
+    );
+    await receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'comment.created.v1' }));
     expect(target.emit).toHaveBeenCalledOnce();
 
     // As in Engine.IO: `drain` while still not writable, then `ready` once writable.
@@ -221,7 +220,7 @@ describe('owning socket replica', () => {
     expect(target.emit).toHaveBeenCalledOnce();
     target.conn.transport.writable = true;
     target.conn.transport.emit('ready');
-    await Promise.all(queued);
+    await turn();
 
     expect(target.emit.mock.calls).toEqual([
       ['change', { type: 'task.updated.v1' }],
@@ -231,36 +230,32 @@ describe('owning socket replica', () => {
     expect(target.conn.close).not.toHaveBeenCalled();
   });
 
-  it('authorizes a queued notice again at the drain and drops it after an eviction or a fence move', async () => {
+  it('drops a queued notice silently after an eviction or a fence move and keeps the others', async () => {
     const target = socket('socket', [taskRoom, otherRoom]);
     const { receiver, registry } = replica([target]);
     target.conn.transport.writable = false;
-    const queued = [
-      receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'evicted' }, otherRoom)),
-      receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'fenced' })),
-      receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'kept' })),
-    ];
-    await turn();
+    await receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'evicted' }, otherRoom));
+    await receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'fenced' }));
+    await receiver.receive(handoff(target.id, Date.now() + 5_000, { type: 'kept' }));
 
     target.rooms.delete(otherRoom);
     registry.hasSubscription.mockResolvedValueOnce(false);
     target.conn.transport.writable = true;
     target.conn.transport.emit('ready');
-    await Promise.all(queued);
+    await turn();
 
     expect(target.emit.mock.calls).toEqual([['change', { type: 'kept' }]]);
+    expect(target.conn.close).not.toHaveBeenCalled();
   });
 
-  it('closes the transport of a socket more than 64 notices behind so its client reconnects', async () => {
+  it('closes the transport of a socket more than 32 notices behind so its client reconnects', async () => {
     const target = socket('socket');
     const { receiver } = replica([target]);
     target.conn.transport.writable = false;
-    const queued = Array.from({ length: 64 }, () => receiver.receive(handoff(target.id)));
-    await turn();
+    for (let notice = 0; notice < 32; notice += 1) await receiver.receive(handoff(target.id));
     expect(target.conn.close).not.toHaveBeenCalled();
 
     await receiver.receive(handoff(target.id));
-    await Promise.all(queued);
 
     expect(target.conn.close).toHaveBeenCalledExactlyOnceWith(true);
     expect(target.disconnect).not.toHaveBeenCalled();
@@ -270,18 +265,107 @@ describe('owning socket replica', () => {
     expect(target.emit).not.toHaveBeenCalled();
   });
 
-  it('settles queued notices as not emitted when the connection closes', async () => {
-    const target = socket('socket');
-    const { receiver, registry } = replica([target]);
-    target.conn.transport.writable = false;
-    const queued = receiver.receive(handoff(target.id));
+  it('closes the transport when a queued notice expires or can no longer be verified', async () => {
+    const expiring = socket('expiring');
+    const unverifiable = socket('unverifiable');
+    const { receiver, registry } = replica([expiring, unverifiable]);
+    expiring.conn.transport.writable = false;
+    unverifiable.conn.transport.writable = false;
+    await receiver.receive(handoff(expiring.id, Date.now() + 30));
+    await receiver.receive(handoff(unverifiable.id));
+
+    await vi.waitFor(() => {
+      expect(expiring.conn.close).toHaveBeenCalledExactlyOnceWith(true);
+    });
+    registry.hasSubscription.mockRejectedValueOnce(new Error('Redis unavailable'));
+    unverifiable.conn.transport.writable = true;
+    unverifiable.conn.transport.emit('ready');
     await turn();
 
-    target.conn.emit('close');
-    await queued;
+    expect(unverifiable.conn.close).toHaveBeenCalledExactlyOnceWith(true);
+    expect(expiring.emit).not.toHaveBeenCalled();
+    expect(unverifiable.emit).not.toHaveBeenCalled();
+  });
 
-    expect(target.emit).not.toHaveBeenCalled();
+  it('records a tracked queued notice only when it is emitted, and never after a close', async () => {
+    const emitted = socket('emitted');
+    const closed = socket('closed');
+    const { receiver, registry } = replica([emitted, closed]);
+    const tracked = (socketId: string) => {
+      const value = JSON.parse(handoff(socketId)) as { delivery: { noticeId?: string } };
+      value.delivery.noticeId = '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b35';
+      return JSON.stringify(value);
+    };
+    emitted.conn.transport.writable = false;
+    closed.conn.transport.writable = false;
+    await receiver.receive(tracked(emitted.id));
+    await receiver.receive(tracked(closed.id));
     expect(registry.markNoticeDelivered).not.toHaveBeenCalled();
+
+    closed.conn.emit('close');
+    emitted.conn.transport.writable = true;
+    emitted.conn.transport.emit('ready');
+    await turn();
+
+    expect(registry.markNoticeDelivered).toHaveBeenCalledExactlyOnceWith(
+      organizationId,
+      '019a5f3c-8d2e-7c4a-9b1f-3e5d7a9c1b35',
+      emitted.id,
+    );
+    expect(closed.emit).not.toHaveBeenCalled();
+  });
+
+  it('frees the inbox at once for stalled sockets, so a healthy socket still receives', async () => {
+    const stalled = [socket('stalled-a'), socket('stalled-b')];
+    const healthy = socket('healthy');
+    const { receiver } = replica([...stalled, healthy]);
+    let inFlight = 0;
+    let mostInFlight = 0;
+    // Counts handoffs as the Redis inbox does against its replica-wide capacity.
+    const inbox = async (serialized: string): Promise<void> => {
+      inFlight += 1;
+      mostInFlight = Math.max(mostInFlight, inFlight);
+      try {
+        await receiver.receive(serialized);
+      } finally {
+        inFlight -= 1;
+      }
+    };
+    for (const target of stalled) target.conn.transport.writable = false;
+
+    await Promise.all(
+      stalled.flatMap((target) => Array.from({ length: 32 }, () => inbox(handoff(target.id)))),
+    );
+    await inbox(handoff(healthy.id));
+
+    expect(inFlight).toBe(0);
+    expect(healthy.emit).toHaveBeenCalledOnce();
+    for (const target of stalled) {
+      expect(target.emit).not.toHaveBeenCalled();
+      expect(target.conn.close).not.toHaveBeenCalled();
+    }
+    expect(mostInFlight).toBeLessThanOrEqual(64);
+  });
+
+  it('does not let a blocked socket first in the room delay presence to the others', async () => {
+    const room = `org:${organizationId}`;
+    const blocked = socket('blocked', [room]);
+    const healthy = socket('healthy', [room]);
+    const { receiver } = replica(
+      [blocked, healthy],
+      new Map([[room, new Set([blocked.id, healthy.id])]]),
+    );
+    blocked.conn.transport.writable = false;
+    const packet = { type: 'user.status-changed.v1' };
+
+    await receiver.deliverPresence(organizationId, packet, () => true);
+
+    expect(healthy.emit).toHaveBeenCalledExactlyOnceWith('change', packet);
+    expect(blocked.emit).not.toHaveBeenCalled();
+    blocked.conn.transport.writable = true;
+    blocked.conn.transport.emit('ready');
+    await turn();
+    expect(blocked.emit).toHaveBeenCalledExactlyOnceWith('change', packet);
   });
 
   it('drops a handoff revoked after publication and before the owning replica can emit', async () => {
