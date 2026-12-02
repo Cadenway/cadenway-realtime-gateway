@@ -1,7 +1,13 @@
 import { socketAuthorityLua } from '../../../../../../infrastructure/redis/realtime-socket-authority.js';
 
-// The marker window covers Identity's longest session (30 days) and one ticket (60 seconds).
-const markerWindowMs = (30 * 24 * 60 * 60 + 60) * 1_000;
+/**
+ * Lists the scope, fact and notice keys and membership markers of one organization, so that its
+ * erasure never scans the keyspace. It outlives every key it names.
+ */
+export const organizationKeyIndexPrefix: string = 'realtime:connection:organization-keys:';
+
+/** The marker window covers Identity's longest session (30 days) and one ticket (60 seconds). */
+export const markerWindowMs: number = (30 * 24 * 60 * 60 + 60) * 1_000;
 const maximumResourceRooms = 32;
 const deliveryHandoffMs = 5_000;
 
@@ -22,6 +28,7 @@ local visibility = KEYS[4]
 local organizationLease = KEYS[5]
 local scopePrefix = KEYS[6]
 local notice = KEYS[7]
+local organizationDeletion = KEYS[8]
 local operation = ARGV[1]
 local identity = ARGV[2]
 local sessionVersion = tonumber(ARGV[3])
@@ -51,6 +58,10 @@ if not membership then return false end
 local membershipVersion = membership[1] or '0'
 
 if operation == 'register' then
+  -- A deleted organization never admits a socket again, whatever its other markers say.
+  if organizationDeletion and redis.call('HGET', organizationDeletion, 'deleted') == '1' then
+    return false
+  end
   local storedIdentity = redis.call('HGET', socket, 'identity')
   if storedIdentity then
     if redis.call('HGET', socket, 'registration') ~= requestId then return false end
@@ -157,6 +168,11 @@ if tonumber(nextVersion) < previousVersion then nextVersion = existing[1] end
 redis.call('HSET', KEYS[1], 'version', nextVersion, 'terminal', ARGV[2])
 if ARGV[3] ~= '' then redis.call('HSET', KEYS[1], 'role', ARGV[3]) end
 redis.call('PEXPIRE', KEYS[1], ${String(markerWindowMs)})
+-- A membership marker is listed in its organization's key index for the erasure.
+if KEYS[2] then
+  redis.call('SADD', KEYS[2], KEYS[1])
+  redis.call('PEXPIRE', KEYS[2], ${String(markerWindowMs)})
+end
 return 1
 `;
 
@@ -175,5 +191,7 @@ if redis.call('EXISTS', KEYS[3]) == 1 then return 0 end
 redis.call('INCR', KEYS[1])
 redis.call('PSETEX', KEYS[2], ${String(markerWindowMs)}, redis.call('GET', KEYS[1]))
 redis.call('PSETEX', KEYS[3], ${String(markerWindowMs)}, '1')
+redis.call('SADD', KEYS[4], KEYS[2], KEYS[3])
+redis.call('PEXPIRE', KEYS[4], ${String(markerWindowMs)})
 return 1
 `;

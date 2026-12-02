@@ -64,7 +64,7 @@ that is unknown, expired or already used closes the socket.
 
 The gateway listens to `session.revoked`, `member.removed` and role changes, and closes the sockets
 concerned. Role changes include the two memberships of `organization.ownership-transferred.v1`
-(behind `REALTIME_OWNERSHIP_TRANSFERS_ENABLED`).
+(behind `REALTIME_OWNERSHIP_TRANSFERS_ENABLED`). The deletion facts of an organization drop its presence and rooms and keep a tombstone (behind `REALTIME_ORGANIZATION_DELETION_ENABLED`).
 
 ### Reconnection
 

@@ -35,12 +35,19 @@ replicas, with a budget of 24 changes per tenant per second. Redis checks that b
 updating the preference. Each replica bounds the number of simultaneous presence operations and
 fan-out deliveries. A busy operation returns `realtime.unavailable` without closing the socket.
 
+The tombstone of a deleted organization (`realtime:organization-deletion:<organizationId>`,
+written by the organization-deletion module) refuses every presence write of that organization in
+the update script, so a late disconnect or expiry never recreates the presence that
+`purgeOrganization` erased. The update script lists each member's lease and state keys in
+`realtime:presence:member-keys:<organizationId>`, which outlives them, so the erasure reads that
+index instead of scanning the keyspace.
+
 ## Public entry points
 
-| Entry point                       | Consumers  |
-| --------------------------------- | ---------- |
-| `public/presence/manage-presence` | connection |
-| `presence.module`                 | connection |
+| Entry point                       | Consumers                         |
+| --------------------------------- | --------------------------------- |
+| `public/presence/manage-presence` | connection, organization-deletion |
+| `presence.module`                 | connection, organization-deletion |
 
 Connection imports this module for presence state and owns the delivery bridge. An explicit
 admission gate remains closed until the Redis subscription is acknowledged.

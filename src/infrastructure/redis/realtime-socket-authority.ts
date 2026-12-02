@@ -36,6 +36,15 @@ export function organizationLeaseKey(organizationId: string): string {
   return `${socketRegistryPrefix}organization-lease:${encodeURIComponent(organizationId.toLowerCase())}`;
 }
 
+/**
+ * Derives the deletion state key of one organization: the highest applied `deletionSequence` and,
+ * once `organization.deleted.v1` applies, the tombstone (`deleted` = 1) that refuses any new
+ * socket registration or presence write of the organization.
+ */
+export function organizationDeletionKey(organizationId: string): string {
+  return `realtime:organization-deletion:${encodeURIComponent(organizationId.toLowerCase())}`;
+}
+
 /** Binds the Redis registration to the exact verified claims without hashing a bearer token. */
 export function socketIdentityFingerprint(session: VerifiedSocketIdentity): string {
   return createHash('sha256')

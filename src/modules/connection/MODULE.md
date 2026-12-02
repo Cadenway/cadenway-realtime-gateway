@@ -108,9 +108,17 @@ slot, and leaving frees one. An authorized request for a new selection at capaci
   Each resource-room registration records its authorized space and list. Redis deduplicates each
   producer fact, so its replay cannot close a more recent connection.
 
+The registration script refuses any socket of an organization with a deletion tombstone.
+`closeOrganization` advances the tenant lease and visibility epochs, closes the sockets of the
+organization room on every replica, then erases the tenant's membership markers, scopes, notice
+progress and visibility epoch; the lease epoch and the fact markers then expire after the marker
+window, when no older registration remains. The marker, scope and notice scripts list their keys
+in `realtime:connection:organization-keys:<organizationId>`, so the erasure reads that index
+instead of scanning the keyspace.
+
 ## Public entry points
 
-| Entry point                               | Consumers |
-| ----------------------------------------- | --------- |
-| `public/connection/connection-recipients` | relays    |
-| `connection.module`                       | relays    |
+| Entry point                               | Consumers                     |
+| ----------------------------------------- | ----------------------------- |
+| `public/connection/connection-recipients` | relays, organization-deletion |
+| `connection.module`                       | relays, organization-deletion |

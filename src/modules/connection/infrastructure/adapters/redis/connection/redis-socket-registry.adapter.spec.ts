@@ -23,6 +23,9 @@ describe('Redis socket registry command failures', () => {
       evalsha,
       incr: vi.fn(),
       sismember: vi.fn(),
+      sscan: vi.fn(),
+      unlink: vi.fn(),
+      pexpire: vi.fn(),
     });
 
     expect(await registry.register('same-socket', identity)).toBe(true);
@@ -42,6 +45,9 @@ describe('Redis socket registry command failures', () => {
       evalsha,
       incr: vi.fn(),
       sismember: vi.fn(),
+      sscan: vi.fn(),
+      unlink: vi.fn(),
+      pexpire: vi.fn(),
     });
     const join = () =>
       registry.join('same-socket', identity, '7', { kind: 'task', taskKey: 'CAD-482' }, 'task:abc');
@@ -59,6 +65,9 @@ describe('Redis socket registry command failures', () => {
       eval: evaluate,
       evalsha,
       sismember: vi.fn(),
+      sscan: vi.fn(),
+      unlink: vi.fn(),
+      pexpire: vi.fn(),
       incr: vi.fn().mockRejectedValue(rejected),
     });
 

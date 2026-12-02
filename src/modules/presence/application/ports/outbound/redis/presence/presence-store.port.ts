@@ -20,6 +20,9 @@ export interface PresenceStore {
   /** Processes at most the requested number of expired members and returns the count examined. */
   expire(limit: number): Promise<number>;
 
+  /** Erases every presence key of a deleted organization; idempotent. Returns the count removed. */
+  purgeOrganization(organizationId: string): Promise<number>;
+
   /**
    * Reads one page of the connection's own organization after the member ID cursor, in the same
    * script that verifies the socket authority. Returns null when that authority is no longer current.

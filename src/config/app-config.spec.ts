@@ -90,6 +90,7 @@ describe('appConfigSchema', () => {
       REALTIME_PAGED_RECIPIENTS_ENABLED: false,
       REALTIME_STATUS_MESSAGE_RELAYS_ENABLED: false,
       REALTIME_OWNERSHIP_TRANSFERS_ENABLED: false,
+      REALTIME_ORGANIZATION_DELETION_ENABLED: false,
       NATS_URL: 'nats://localhost:4222',
       NATS_USER: 'realtime-gateway',
       NATS_PASSWORD: 'realtimegateway',
@@ -120,6 +121,20 @@ describe('appConfigSchema', () => {
       validEnvironment({ REALTIME_OWNERSHIP_TRANSFERS_ENABLED: 'true' }),
     );
     expect(enabled.REALTIME_OWNERSHIP_TRANSFERS_ENABLED).toBe(true);
+  });
+
+  it('consumes the organization deletion only through its explicit switch', () => {
+    const enabled = loadConfig(
+      appConfigSchema,
+      validEnvironment({ REALTIME_ORGANIZATION_DELETION_ENABLED: 'true' }),
+    );
+    expect(enabled.REALTIME_ORGANIZATION_DELETION_ENABLED).toBe(true);
+    expect(() =>
+      loadConfig(
+        appConfigSchema,
+        validEnvironment({ REALTIME_ORGANIZATION_DELETION_ENABLED: 'yes' }),
+      ),
+    ).toThrow(/REALTIME_ORGANIZATION_DELETION_ENABLED/u);
   });
 
   it('reads the broker of the gateway with the rules of the messaging package', () => {

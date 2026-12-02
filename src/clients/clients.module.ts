@@ -2,6 +2,7 @@ import { CONFIG, InternalHttpClient, InternalTokenSigner } from '@cadenway/nest-
 import { Module } from '@nestjs/common';
 
 import type { AppConfig } from '../config/app-config.js';
+import { RealtimeDeletedOrganizationsClient } from './realtime-deleted-organizations.client.js';
 import { RealtimeIdentityClient } from './realtime-identity.client.js';
 import { RealtimeOrganizationClient } from './realtime-organization.client.js';
 import { RealtimeTaskClient } from './realtime-task.client.js';
@@ -19,6 +20,21 @@ import { RealtimeTaskClient } from './realtime-task.client.js';
             baseUrl: config.ORGANIZATION_SERVICE_URL,
             signer,
             callTimeoutMs: 400,
+          }),
+        ),
+    },
+    {
+      provide: RealtimeDeletedOrganizationsClient,
+      inject: [CONFIG, InternalTokenSigner],
+      useFactory: (
+        config: AppConfig,
+        signer: InternalTokenSigner,
+      ): RealtimeDeletedOrganizationsClient =>
+        new RealtimeDeletedOrganizationsClient(
+          new InternalHttpClient({
+            service: 'organization-service',
+            baseUrl: config.ORGANIZATION_SERVICE_URL,
+            signer,
           }),
         ),
     },
@@ -47,6 +63,11 @@ import { RealtimeTaskClient } from './realtime-task.client.js';
         ),
     },
   ],
-  exports: [RealtimeIdentityClient, RealtimeOrganizationClient, RealtimeTaskClient],
+  exports: [
+    RealtimeDeletedOrganizationsClient,
+    RealtimeIdentityClient,
+    RealtimeOrganizationClient,
+    RealtimeTaskClient,
+  ],
 })
 export class RealtimeClientsModule {}

@@ -51,6 +51,7 @@ function fixture() {
     invalidateOrganizationLeases: vi
       .fn<RecipientRegistry['invalidateOrganizationLeases']>()
       .mockResolvedValue(undefined),
+    purgeOrganization: vi.fn<RecipientRegistry['purgeOrganization']>().mockResolvedValue(0),
   } satisfies RecipientRegistry;
   const transport = {
     scan: vi.fn<RecipientTransport['scan']>(),
@@ -264,6 +265,35 @@ describe('ConnectionRecipients', () => {
     expect(transport.disconnect).toHaveBeenCalledExactlyOnceWith(earlier);
     expect(registry.markOrganizationChanged.mock.invocationCallOrder[0]).toBeLessThan(
       registry.readFence.mock.invocationCallOrder[0] ?? 0,
+    );
+  });
+
+  it('closes a deleted organization after fencing it, never a socket of another tenant, then purges it', async () => {
+    const { connections, registry, transport } = fixture();
+    const fenced = recipient();
+    const other = {
+      ...fenced,
+      socketId: 'other',
+      session: { ...fenced.session, organizationId: otherOrganization },
+    };
+    transport.read.mockResolvedValue([fenced, other]);
+    registry.readFence.mockResolvedValue(null);
+
+    registry.purgeOrganization.mockResolvedValueOnce(4);
+    await expect(connections.closeOrganization(organization)).resolves.toBe(5);
+
+    expect(registry.invalidateOrganizationLeases).toHaveBeenCalledExactlyOnceWith(
+      organization,
+      'organization-deleted',
+    );
+    expect(transport.read).toHaveBeenCalledExactlyOnceWith(`org:${organization}`, true);
+    expect(transport.disconnect).toHaveBeenCalledExactlyOnceWith(fenced);
+    expect(registry.purgeOrganization).toHaveBeenCalledExactlyOnceWith(organization);
+    expect(registry.invalidateOrganizationLeases.mock.invocationCallOrder[0]).toBeLessThan(
+      transport.read.mock.invocationCallOrder[0] ?? 0,
+    );
+    expect(transport.disconnect.mock.invocationCallOrder[0]).toBeLessThan(
+      registry.purgeOrganization.mock.invocationCallOrder[0] ?? 0,
     );
   });
 

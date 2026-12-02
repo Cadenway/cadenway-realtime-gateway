@@ -224,6 +224,9 @@ describe('Redis socket registry across two gateway instances', () => {
       eval: secondClient.eval.bind(secondClient),
       incr: secondClient.incr.bind(secondClient),
       sismember: secondClient.sismember.bind(secondClient),
+      sscan: secondClient.sscan.bind(secondClient),
+      unlink: secondClient.unlink.bind(secondClient),
+      pexpire: secondClient.pexpire.bind(secondClient),
       evalsha: async (digest, keys, ...parts) => {
         await secondClient.evalsha(digest, keys, ...parts);
         return secondClient.evalsha(digest, keys, ...parts);

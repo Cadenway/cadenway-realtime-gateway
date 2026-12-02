@@ -25,6 +25,17 @@ export interface SearchMembership {
      * @maximum 9007199254740991
      */
   version: number;
+  /**
+     * Generation of the personal API tokens of the organization: `0` until a deletion of the
+     * organization is cancelled, then one more in the transaction of each cancellation.
+     * identity-service stores, with each new token, the generation of the proof that
+     * authorized its creation, and treats a token whose stored generation is lower than the
+     * current one as inactive. A release of organization-service from before the deletion
+     * leaves it out; a caller reads it as `0`. Other callers ignore it.
+     * @minimum 0
+     * @maximum 9007199254740991
+     */
+  apiTokenGeneration?: number;
 }
 
 export type AccountMembershipPageItemsItem = {
@@ -42,6 +53,36 @@ export type NextCursor = string | null;
 export interface AccountMembershipPage {
   /** @maxItems 100 */
   items: AccountMembershipPageItemsItem[];
+  nextCursor: NextCursor | null;
+}
+
+/**
+ * What the last email of the owner shows of the organization.
+ */
+export type DeletedOrganizationOrganization = {
+  /**
+     * @minLength 1
+     * @maxLength 120
+     */
+  name: string;
+};
+
+/**
+ * The tombstone of an organization deleted for good; nothing else of it is kept.
+ */
+export interface DeletedOrganization {
+  organizationId: string;
+  /** When the final deletion committed, the `occurredAt` of its `organization.deleted.v1`. */
+  deletedAt: string;
+  /** The owner at the final deletion, the `ownerUserId` of its `organization.deleted.v1`. */
+  ownerUserId: string;
+  /** What the last email of the owner shows of the organization. */
+  organization: DeletedOrganizationOrganization;
+}
+
+export interface DeletedOrganizationPage {
+  /** @maxItems 100 */
+  items: DeletedOrganization[];
   nextCursor: NextCursor | null;
 }
 
@@ -69,6 +110,8 @@ export interface Problem {
   /** Members specific to the code, for example the fields that failed validation. */
   details?: ProblemDetails;
 }
+
+export type Schema = string;
 
 /**
  * `request.invalid` for invalid input, including an invalid organization export cursor.
@@ -123,6 +166,18 @@ export type AccountMembershipsAccessRefusedResponse = Problem;
 export type AccountMembershipsUnavailableResponse = Problem;
 
 /**
+ * `auth.issuer-not-allowed` for an issuer that does not erase tenant data,
+ * `auth.actor-not-allowed` for another actor type or ID or for a delegated role or scopes,
+ * or `auth.organization-not-allowed` for an organization-scoped token.
+ */
+export type DeletedOrganizationsAccessRefusedResponse = Problem;
+
+/**
+ * `organization.unavailable` when Organization cannot read the tombstones; no partial page is returned.
+ */
+export type DeletedOrganizationsUnavailableResponse = Problem;
+
+/**
  * Opaque cursor taken from the `nextCursor` of the previous page.
  */
 export type CursorParameter = string;
@@ -132,9 +187,25 @@ export type CursorParameter = string;
  */
 export type LimitParameter = number;
 
+/**
+ * Opaque authenticated cursor returned as `nextCursor` by the preceding page.
+ */
+export type IdentityMembershipCursorParameter = Schema & string;
+
 export type ListAccountMembershipsInternalParams = {
   /** Opaque cursor taken from the `nextCursor` of the previous page. */
   cursor?: CursorParameter;
+  /**
+   * Page size.
+   * @minimum 1
+   * @maximum 100
+   */
+  limit?: LimitParameter;
+};
+
+export type ListDeletedOrganizationsInternalParams = {
+  /** Opaque authenticated cursor returned as `nextCursor` by the preceding page. */
+  cursor?: IdentityMembershipCursorParameter;
   /**
    * Page size.
    * @minimum 1
@@ -170,8 +241,11 @@ const getGetSearchMembershipInternalUrl = () => {
  *
  * Returns the active membership's ID, version and role in one current tenant snapshot.
  * The membership ID changes after removal and rejoining. The version is the version of
- * that membership, independent of the organization's version. An unknown organization or
- * absent active membership yields the same `404 organization.not-found`. Search uses this
+ * that membership, independent of the organization's version. An unknown organization,
+ * an organization whose deletion is pending or done, or an absent active membership yields
+ * the same `404 organization.not-found`. `apiTokenGeneration` counts the cancellations of a deletion of the
+ * organization: identity-service treats a personal API token of the organization stored
+ * with a lower generation as inactive (see "Deletion of an organization"). Search uses this
  * proof to check that Task evaluates candidate access against the same membership identity
  * and version. Identity uses the current role and compares the membership ID before exposing
  * a session's selected organization. Task checks the current membership before applying
@@ -251,7 +325,71 @@ const listAccountMembershipsInternal = async (userId: string,
 
 
 
-return { getSearchMembershipInternal, getGetSearchMembershipInternalUrl, listAccountMembershipsInternal, getListAccountMembershipsInternalUrl };
+const getListDeletedOrganizationsInternalUrl = (params?: ListDeletedOrganizationsInternalParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/internal/v1/deleted-organizations?${stringifiedParams}` : `/internal/v1/deleted-organizations`
+}
+
+/**
+ * Lists the tombstones of the organizations deleted for good (`organization.deleted.v1`),
+ * in the order of their deletion (`deletedAt`, then id), for a consumer that recovers missed
+ * events or rebuilds a projection: it records each organization as deleted, erases what it
+ * still holds of it and ignores any later event of it. organization-service writes each
+ * tombstone in the transaction that ends the deletion and appends its
+ * `organization.deleted.v1`, so every committed deletion is here, and nothing that did not
+ * commit. A tombstone holds the organization id, its deletion time, its owner at that time
+ * (`ownerUserId`) and its name, nothing else, so that a consumer that discovers a deletion here
+ * completes its final side effects as from `organization.deleted.v1` (notification-service
+ * sends the last email of the owner); it is never removed. An organization whose deletion is only scheduled is not listed: it may still be
+ * cancelled.
+ *
+ * Requires a `system` actor whose id is the issuer, one of `identity-service`,
+ * `task-service`, `storage-service`, `document-service`, `notification-service`,
+ * `automation-service`, `integration-service`, `search-service`, `billing-service` and
+ * `realtime-gateway`, and no organization, delegated role or scopes in the token
+ * (`403 auth.organization-not-allowed` for an organization-scoped token). Every response
+ * carries `Cache-Control: private, no-store`.
+ *
+ * The opaque, authenticated cursor binds this operation and the last returned tombstone;
+ * the next page starts strictly after it, so a deletion committed meanwhile appears on a
+ * later page. An invalid cursor answers `400 request.invalid`. Only `nextCursor: null` marks
+ * the end of the tombstones known at the time of the read. A consumer subscribes to
+ * `organization.deleted.v1` before its first page, so that a deletion that commits during
+ * the scan, including one whose `deletedAt` sorts before the cursor, reaches it as an event.
+ * Emits nothing.
+ * @summary List the organizations deleted for good
+ */
+const listDeletedOrganizationsInternal = async (params?: ListDeletedOrganizationsInternalParams, options?: RequestInit): Promise<listDeletedOrganizationsInternalResponse> => {
+
+  const res = await fetchFn(getListDeletedOrganizationsInternalUrl(params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: listDeletedOrganizationsInternalResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as listDeletedOrganizationsInternalResponse
+}
+
+
+
+return { getSearchMembershipInternal, getGetSearchMembershipInternalUrl, listAccountMembershipsInternal, getListAccountMembershipsInternalUrl, listDeletedOrganizationsInternal, getListDeletedOrganizationsInternalUrl };
 };
 
 export type getSearchMembershipInternalResponse200 = {
@@ -327,3 +465,38 @@ export type listAccountMembershipsInternalResponseError = (listAccountMembership
 };
 
 export type listAccountMembershipsInternalResponse = (listAccountMembershipsInternalResponseSuccess | listAccountMembershipsInternalResponseError)
+
+
+export type listDeletedOrganizationsInternalResponse200 = {
+  data: DeletedOrganizationPage
+  status: 200
+}
+
+export type listDeletedOrganizationsInternalResponse400 = {
+  data: BadRequestResponse
+  status: 400
+}
+
+export type listDeletedOrganizationsInternalResponse401 = {
+  data: InternalTokenRefusedResponse
+  status: 401
+}
+
+export type listDeletedOrganizationsInternalResponse403 = {
+  data: DeletedOrganizationsAccessRefusedResponse
+  status: 403
+}
+
+export type listDeletedOrganizationsInternalResponse503 = {
+  data: DeletedOrganizationsUnavailableResponse
+  status: 503
+}
+
+export type listDeletedOrganizationsInternalResponseSuccess = (listDeletedOrganizationsInternalResponse200) & {
+  headers: Headers;
+};
+export type listDeletedOrganizationsInternalResponseError = (listDeletedOrganizationsInternalResponse400 | listDeletedOrganizationsInternalResponse401 | listDeletedOrganizationsInternalResponse403 | listDeletedOrganizationsInternalResponse503) & {
+  headers: Headers;
+};
+
+export type listDeletedOrganizationsInternalResponse = (listDeletedOrganizationsInternalResponseSuccess | listDeletedOrganizationsInternalResponseError)

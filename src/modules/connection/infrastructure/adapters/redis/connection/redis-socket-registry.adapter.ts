@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import {
   membershipKey,
+  organizationDeletionKey,
   organizationLeaseKey,
   sessionKey,
   socketIdentityFingerprint,
@@ -17,7 +18,9 @@ import type { SocketRegistryPort } from '../../../../application/ports/outbound/
 import {
   invalidateOrganizationLeasesScript,
   invalidateScopeScript,
+  markerWindowMs,
   markSocketInvalidationScript,
+  organizationKeyIndexPrefix,
   socketRegistryScript,
   socketRoomLimitReply,
 } from './redis-socket-registry.scripts.js';
@@ -38,12 +41,29 @@ interface RedisRegistryCommands {
 
   /** Checks a socket in a retained notice's delivery set. */
   sismember(key: string, member: string): Promise<number>;
+
+  /** Iterates an organization's key index, for the erasure of a deleted organization. */
+  sscan(
+    key: string,
+    cursor: string,
+    countToken: 'COUNT',
+    count: number,
+  ): Promise<[cursor: string, elements: string[]]>;
+
+  /** Removes keys without blocking the server. */
+  unlink(...keys: string[]): Promise<number>;
+
+  /** Bounds the remaining life of a key. */
+  pexpire(key: string, milliseconds: number): Promise<number>;
   // #endregion
 }
 
 const maximumHandoffBytes = 8_192;
-const markNoticeScript =
-  "redis.call('SADD', KEYS[1], ARGV[1]); redis.call('PEXPIRE', KEYS[1], 86400000); return 1";
+const markNoticeScript = `redis.call('SADD', KEYS[1], ARGV[1])
+redis.call('PEXPIRE', KEYS[1], 86400000)
+redis.call('SADD', KEYS[2], KEYS[1])
+redis.call('PEXPIRE', KEYS[2], ${String(markerWindowMs)})
+return 1`;
 const socketScriptDigest = createHash('sha1').update(socketRegistryScript).digest('hex');
 const markerScriptDigest = createHash('sha1').update(markSocketInvalidationScript).digest('hex');
 const organizationLeaseDigest = createHash('sha1')
@@ -57,6 +77,10 @@ function scopePrefix(organizationId: string): string {
 
 function noticeKey(organizationId: string, noticeId: string): string {
   return `${socketRegistryPrefix}notice:${encodeURIComponent(organizationId)}:${encodeURIComponent(noticeId)}`;
+}
+
+function organizationKeyIndex(organizationId: string): string {
+  return `${organizationKeyIndexPrefix}${encodeURIComponent(organizationId.toLowerCase())}`;
 }
 
 function visibilityKey(organizationId: string): string {
@@ -188,7 +212,7 @@ export class RedisSocketRegistry implements SocketRegistryPort {
     await this.run(
       markNoticeScript,
       createHash('sha1').update(markNoticeScript).digest('hex'),
-      [noticeKey(organizationId, noticeId)],
+      [noticeKey(organizationId, noticeId), organizationKeyIndex(organizationId)],
       [socketId],
     );
   }
@@ -252,7 +276,13 @@ export class RedisSocketRegistry implements SocketRegistryPort {
     version: number,
     role: RealtimeSession['role'],
   ): Promise<void> {
-    await this.mark(membershipKey(organizationId, memberId), version, false, role);
+    await this.mark(
+      membershipKey(organizationId, memberId),
+      version,
+      false,
+      role,
+      organizationKeyIndex(organizationId),
+    );
   }
 
   /** Fences a removed membership within its tenant before the caller evicts its sockets. */
@@ -261,7 +291,13 @@ export class RedisSocketRegistry implements SocketRegistryPort {
     memberId: string,
     version: number,
   ): Promise<void> {
-    await this.mark(membershipKey(organizationId, memberId), version, true, '');
+    await this.mark(
+      membershipKey(organizationId, memberId),
+      version,
+      true,
+      '',
+      organizationKeyIndex(organizationId),
+    );
   }
 
   /** Advances the tenant epoch before handling access, placement or lifecycle invalidation. */
@@ -287,6 +323,41 @@ export class RedisSocketRegistry implements SocketRegistryPort {
     );
   }
 
+  /**
+   * Erases the Redis state of a deleted organization once its leases are fenced, through the
+   * organization's key index rather than a keyspace scan: membership markers, resource scopes,
+   * notice progress and the visibility epoch. The lease epoch and the fact markers stay until every
+   * older registration has expired, so none becomes current again and a later pass changes
+   * nothing. Keys written by a release before the index expire within the marker window. Returns
+   * how many keys went.
+   */
+  public async purgeOrganization(organizationId: string): Promise<number> {
+    const tenant = encodeURIComponent(organizationId.toLowerCase());
+    const index = organizationKeyIndex(organizationId);
+    const owned = [
+      `${socketRegistryPrefix}member:${tenant}:`,
+      `${socketRegistryPrefix}scope:${tenant}:`,
+      `${socketRegistryPrefix}notice:${tenant}:`,
+    ];
+    try {
+      let removed = 0;
+      let cursor = '0';
+      do {
+        const [next, names] = await this.redis.sscan(index, cursor, 'COUNT', 500);
+        // Only this organization's keys, whatever the index holds.
+        const keys = names.filter((name) => owned.some((prefix) => name.startsWith(prefix)));
+        if (keys.length > 0) removed += await this.redis.unlink(...keys);
+        cursor = next;
+      } while (cursor !== '0');
+      await this.redis.unlink(index);
+      removed += await this.redis.unlink(visibilityKey(organizationId));
+      await this.redis.pexpire(organizationLeaseKey(organizationId), markerWindowMs);
+      return removed;
+    } catch {
+      throw new Error('Redis socket registry is unavailable.');
+    }
+  }
+
   /** Advances the generation for just one resource and fences stale in-flight proof reads. */
   public async invalidateScope(
     organizationId: string,
@@ -298,7 +369,12 @@ export class RedisSocketRegistry implements SocketRegistryPort {
     await this.run(
       invalidateScopeScript,
       scopeDigest,
-      [visibilityKey(organizationId), `${prefix}${kind}:${scopeId}`, `${prefix}fact:${factId}`],
+      [
+        visibilityKey(organizationId),
+        `${prefix}${kind}:${scopeId}`,
+        `${prefix}fact:${factId}`,
+        organizationKeyIndex(organizationId),
+      ],
       [],
     );
   }
@@ -333,6 +409,7 @@ export class RedisSocketRegistry implements SocketRegistryPort {
         organizationLeaseKey(session.organizationId),
         scopePrefix(session.organizationId),
         noticeId === undefined ? '' : noticeKey(session.organizationId, noticeId),
+        organizationDeletionKey(session.organizationId),
       ],
       [
         operation,
@@ -358,6 +435,7 @@ export class RedisSocketRegistry implements SocketRegistryPort {
     version: number,
     terminal: boolean,
     role: RealtimeSession['role'] | '',
+    index?: string,
   ): Promise<void> {
     if (!Number.isSafeInteger(version) || version < 1) {
       throw new Error('Invalid socket invalidation version.');
@@ -365,7 +443,7 @@ export class RedisSocketRegistry implements SocketRegistryPort {
     await this.run(
       markSocketInvalidationScript,
       markerScriptDigest,
-      [key],
+      index === undefined ? [key] : [key, index],
       [String(version), terminal ? '1' : '0', role],
     );
   }

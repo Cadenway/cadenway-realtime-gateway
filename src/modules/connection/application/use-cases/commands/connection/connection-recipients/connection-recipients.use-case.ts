@@ -276,6 +276,22 @@ export class ConnectionRecipients {
     return this.registry.invalidateOrganizationLeases(organizationId, factId);
   }
 
+  /**
+   * Closes a deleted organization for good: fences every registration of the tenant, closes the
+   * sockets of its organization room on every replica, then erases its Redis markers and epochs.
+   * Idempotent; a failure leaves the work for a retry. New registrations are already refused by
+   * the organization's tombstone, which the caller records first. Returns how many sockets closed
+   * and keys went, so that a pass that found nothing can be recognized.
+   */
+  public async closeOrganization(organizationId: string): Promise<number> {
+    await this.registry.invalidateOrganizationLeases(organizationId, 'organization-deleted');
+    const closed = await this.closeInvalidated(
+      `org:${organizationId}`,
+      (session) => session.organizationId === organizationId,
+    );
+    return closed + (await this.registry.purgeOrganization(organizationId));
+  }
+
   /** Applies one resource fence before any further delivery can use older authorization. */
   public invalidateScope(
     organizationId: string,
@@ -334,12 +350,15 @@ export class ConnectionRecipients {
   private async closeInvalidated(
     room: string,
     matches: (session: RealtimeSession) => boolean,
-  ): Promise<void> {
+  ): Promise<number> {
     const candidates = await this.transport.read(room, true);
+    let closed = 0;
     for (const recipient of candidates) {
       if (!matches(recipient.session) || (await this.fence(recipient)) !== null) continue;
       this.transport.disconnect(recipient);
+      closed += 1;
     }
+    return closed;
   }
   // #endregion
 }
