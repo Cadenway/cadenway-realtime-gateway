@@ -1,5 +1,11 @@
 import { socketAuthorityLua } from '../../../../../../infrastructure/redis/realtime-socket-authority.js';
 
+/**
+ * Lists the scope, fact and notice keys and membership markers of one organization, so that its
+ * erasure never scans the keyspace. It outlives every key it names.
+ */
+export const organizationKeyIndexPrefix: string = 'realtime:connection:organization-keys:';
+
 /** The marker window covers Identity's longest session (30 days) and one ticket (60 seconds). */
 export const markerWindowMs: number = (30 * 24 * 60 * 60 + 60) * 1_000;
 const maximumResourceRooms = 32;
@@ -162,6 +168,11 @@ if tonumber(nextVersion) < previousVersion then nextVersion = existing[1] end
 redis.call('HSET', KEYS[1], 'version', nextVersion, 'terminal', ARGV[2])
 if ARGV[3] ~= '' then redis.call('HSET', KEYS[1], 'role', ARGV[3]) end
 redis.call('PEXPIRE', KEYS[1], ${String(markerWindowMs)})
+-- A membership marker is listed in its organization's key index for the erasure.
+if KEYS[2] then
+  redis.call('SADD', KEYS[2], KEYS[1])
+  redis.call('PEXPIRE', KEYS[2], ${String(markerWindowMs)})
+end
 return 1
 `;
 
@@ -180,5 +191,7 @@ if redis.call('EXISTS', KEYS[3]) == 1 then return 0 end
 redis.call('INCR', KEYS[1])
 redis.call('PSETEX', KEYS[2], ${String(markerWindowMs)}, redis.call('GET', KEYS[1]))
 redis.call('PSETEX', KEYS[3], ${String(markerWindowMs)}, '1')
+redis.call('SADD', KEYS[4], KEYS[2], KEYS[3])
+redis.call('PEXPIRE', KEYS[4], ${String(markerWindowMs)})
 return 1
 `;

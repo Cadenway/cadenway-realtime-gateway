@@ -59,7 +59,11 @@ scheduling through `session.organization-changed.v1` and the membership revalida
   (`realtime:presence:<organizationId>:*`, the snapshot index and status budget, and its entries
   of the expiry index) and the connection markers, scopes, notice progress and visibility epoch.
   The lease epoch and the deletion's own fact marker stay until every older registration has
-  expired.
+  expired. The erasure never scans the keyspace: the presence script lists each member's lease and
+  state keys in `realtime:presence:member-keys:<organizationId>`, and the connection scripts list
+  membership markers, scopes and notice progress in
+  `realtime:connection:organization-keys:<organizationId>`. Keys written by a release before these
+  indexes are not listed and expire on their own: presence within a day, markers within 30 days.
 - Each erasure attempt leases the organization to a fresh token and counts the attempt; the
   lease, also the backoff of a failed attempt, doubles from two minutes up to one hour, so
   erasures never overlap and a failing one never blocks the others. Only the holder of the lease

@@ -38,7 +38,9 @@ fan-out deliveries. A busy operation returns `realtime.unavailable` without clos
 The tombstone of a deleted organization (`realtime:organization-deletion:<organizationId>`,
 written by the organization-deletion module) refuses every presence write of that organization in
 the update script, so a late disconnect or expiry never recreates the presence that
-`purgeOrganization` erased.
+`purgeOrganization` erased. The update script lists each member's lease and state keys in
+`realtime:presence:member-keys:<organizationId>`, which outlives them, so the erasure reads that
+index instead of scanning the keyspace.
 
 ## Public entry points
 

@@ -139,9 +139,20 @@ describe('Redis organization deletion', () => {
     );
     const record = new RecordOrganizationDeletion(store, erase, randomUUID);
 
+    // The writers index the organization's keys, so the erasure never scans the keyspace.
+    const connectionIndex = `realtime:connection:organization-keys:${atelierNordId}`;
+    const presenceIndex = `realtime:presence:member-keys:${atelierNordId}`;
+    await expect(redis.smembers(connectionIndex)).resolves.toHaveLength(3);
+    await expect(redis.smembers(presenceIndex)).resolves.toEqual(
+      expect.arrayContaining([
+        `realtime:presence:${atelierNordId}:${deleted.memberId}:sockets`,
+        `realtime:presence:${atelierNordId}:${deleted.memberId}:state`,
+      ]),
+    );
     await expect(record.execute(atelierNordId, { kind: 'deleted', sequence: 3 })).resolves.toBe(
       'applied',
     );
+    await expect(redis.exists(connectionIndex, presenceIndex)).resolves.toBe(0);
 
     const { socketId: deletedSocketId, ...deletedSession } = deleted;
     expect(transport.disconnect).toHaveBeenCalledExactlyOnceWith({

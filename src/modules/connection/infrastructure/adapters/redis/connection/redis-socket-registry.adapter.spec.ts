@@ -23,7 +23,7 @@ describe('Redis socket registry command failures', () => {
       evalsha,
       incr: vi.fn(),
       sismember: vi.fn(),
-      scan: vi.fn(),
+      sscan: vi.fn(),
       unlink: vi.fn(),
       pexpire: vi.fn(),
     });
@@ -45,7 +45,7 @@ describe('Redis socket registry command failures', () => {
       evalsha,
       incr: vi.fn(),
       sismember: vi.fn(),
-      scan: vi.fn(),
+      sscan: vi.fn(),
       unlink: vi.fn(),
       pexpire: vi.fn(),
     });
@@ -65,7 +65,7 @@ describe('Redis socket registry command failures', () => {
       eval: evaluate,
       evalsha,
       sismember: vi.fn(),
-      scan: vi.fn(),
+      sscan: vi.fn(),
       unlink: vi.fn(),
       pexpire: vi.fn(),
       incr: vi.fn().mockRejectedValue(rejected),
