@@ -18,6 +18,7 @@ import { appConfigSchema, type AppConfig } from './config/app-config.js';
 import { SocketIoRedisReadiness } from './infrastructure/redis/redis-io.adapter.js';
 import { RedisModule } from './infrastructure/redis/redis.module.js';
 import { ConnectionModule } from './modules/connection/connection.module.js';
+import { OrganizationDeletionModule } from './modules/organization-deletion/organization-deletion.module.js';
 import { RelaysModule } from './modules/relays/relays.module.js';
 import { RealtimeAdmissionGates } from './infrastructure/redis/realtime-admission-gates.js';
 
@@ -151,6 +152,7 @@ export function messagingOptions(config: AppConfig): MessagingModuleOptions {
     }),
     ConnectionModule,
     RelaysModule,
+    OrganizationDeletionModule,
   ],
 })
 export class AppModule {}

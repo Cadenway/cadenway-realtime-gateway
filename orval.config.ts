@@ -25,6 +25,7 @@ export default defineConfig({
   'organization-service': internalRoutes('organization-service', [
     'getSearchMembershipInternal',
     'listAccountMembershipsInternal',
+    'listDeletedOrganizationsInternal',
   ]),
   'task-service': internalRoutes('task-service', [
     'checkListAccessInternal',

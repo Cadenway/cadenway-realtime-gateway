@@ -4,6 +4,7 @@ import type { Redis } from 'ioredis';
 
 import {
   membershipKey,
+  organizationDeletionKey,
   organizationLeaseKey,
   sessionKey,
   socketAuthorityLua,
@@ -43,6 +44,8 @@ type PresenceUpdate =
 // Redis serializes the lease update, visible transition and publication across instances.
 const updateScript = `
 ${socketAuthorityLua}
+-- The tombstone of a deleted organization, always the last key, refuses any presence write.
+if redis.call('HGET', KEYS[#KEYS], 'deleted') == '1' then return 0 end
 local time = redis.call('TIME')
 local now = time[1] * 1000 + math.floor(time[2] / 1000)
 local action, socket, deadline, status = ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4]
@@ -266,6 +269,50 @@ export class RedisPresenceStore implements PresenceStore {
     return reply === null ? null : readPage(reply);
   }
 
+  /**
+   * Erases every presence key of a deleted organization: its expiry index entries, member leases
+   * and states, snapshot index and status budget. The caller records the tombstone first, so a
+   * late disconnect or expiry cannot write them again. Idempotent; returns how many entries and
+   * keys went, so that a pass that found nothing can be recognized.
+   */
+  public async purgeOrganization(organizationId: string): Promise<number> {
+    let removed = 0;
+    const tenant = organizationId.toLowerCase();
+    if (!identifier.test(tenant)) throw new Error('Invalid presence scope');
+    let cursor = '0';
+    do {
+      const [next, entries] = await this.redis.zscan(
+        dueKey,
+        cursor,
+        'MATCH',
+        `${tenant}/*`,
+        'COUNT',
+        pageSize,
+      );
+      const members = entries.filter((_, index) => index % 2 === 0);
+      if (members.length > 0) removed += await this.redis.zrem(dueKey, ...members);
+      cursor = next;
+    } while (cursor !== '0');
+    cursor = '0';
+    do {
+      const [next, keys] = await this.redis.scan(
+        cursor,
+        'MATCH',
+        `realtime:presence:${tenant}:*`,
+        'COUNT',
+        500,
+      );
+      if (keys.length > 0) removed += await this.redis.unlink(...keys);
+      cursor = next;
+    } while (cursor !== '0');
+    removed += await this.redis.unlink(
+      visibleIndexKey(tenant),
+      visibleStatusKey(tenant),
+      `realtime:presence:status-admission:${tenant}`,
+    );
+    return removed;
+  }
+
   /** Validates socket authority and publishes any resulting transition in the same script. */
   private async update(update: PresenceUpdate): Promise<boolean | 'limited'> {
     const { action, connection } = update;
@@ -286,7 +333,7 @@ export class RedisPresenceStore implements PresenceStore {
     const base = `realtime:presence:${organizationId}:${memberId}`;
     const result = await this.redis.eval(
       updateScript,
-      authority === undefined ? 5 : 10,
+      authority === undefined ? 6 : 11,
       `${base}:sockets`,
       `${base}:state`,
       dueKey,
@@ -301,6 +348,7 @@ export class RedisPresenceStore implements PresenceStore {
             organizationLeaseKey(organizationId),
             `realtime:presence:status-admission:${organizationId}`,
           ]),
+      organizationDeletionKey(organizationId),
       action,
       connection.socketId,
       authority?.expiresAt ?? 0,

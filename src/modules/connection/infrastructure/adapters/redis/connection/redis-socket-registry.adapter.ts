@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import {
   membershipKey,
+  organizationDeletionKey,
   organizationLeaseKey,
   sessionKey,
   socketIdentityFingerprint,
@@ -17,6 +18,7 @@ import type { SocketRegistryPort } from '../../../../application/ports/outbound/
 import {
   invalidateOrganizationLeasesScript,
   invalidateScopeScript,
+  markerWindowMs,
   markSocketInvalidationScript,
   socketRegistryScript,
   socketRoomLimitReply,
@@ -38,6 +40,21 @@ interface RedisRegistryCommands {
 
   /** Checks a socket in a retained notice's delivery set. */
   sismember(key: string, member: string): Promise<number>;
+
+  /** Iterates the keyspace by pattern, for the erasure of a deleted organization. */
+  scan(
+    cursor: string,
+    matchToken: 'MATCH',
+    pattern: string,
+    countToken: 'COUNT',
+    count: number,
+  ): Promise<[cursor: string, elements: string[]]>;
+
+  /** Removes keys without blocking the server. */
+  unlink(...keys: string[]): Promise<number>;
+
+  /** Bounds the remaining life of a key. */
+  pexpire(key: string, milliseconds: number): Promise<number>;
   // #endregion
 }
 
@@ -287,6 +304,29 @@ export class RedisSocketRegistry implements SocketRegistryPort {
     );
   }
 
+  /**
+   * Erases the Redis state of a deleted organization once its leases are fenced: membership
+   * markers, resource scopes, notice progress and the visibility epoch. The lease
+   * epoch stays until every older registration has expired, so none becomes current again. Returns
+   * how many keys went.
+   */
+  public async purgeOrganization(organizationId: string): Promise<number> {
+    const tenant = encodeURIComponent(organizationId.toLowerCase());
+    try {
+      let removed = 0;
+      // The fact markers stay until they expire: the deletion's own marker keeps a later pass from
+      // advancing the epochs again.
+      for (const scope of ['member', 'scope', 'notice']) {
+        removed += await this.unlinkMatching(`${socketRegistryPrefix}${scope}:${tenant}:*`);
+      }
+      removed += await this.redis.unlink(visibilityKey(organizationId));
+      await this.redis.pexpire(organizationLeaseKey(organizationId), markerWindowMs);
+      return removed;
+    } catch {
+      throw new Error('Redis socket registry is unavailable.');
+    }
+  }
+
   /** Advances the generation for just one resource and fences stale in-flight proof reads. */
   public async invalidateScope(
     organizationId: string,
@@ -333,6 +373,7 @@ export class RedisSocketRegistry implements SocketRegistryPort {
         organizationLeaseKey(session.organizationId),
         scopePrefix(session.organizationId),
         noticeId === undefined ? '' : noticeKey(session.organizationId, noticeId),
+        organizationDeletionKey(session.organizationId),
       ],
       [
         operation,
@@ -368,6 +409,18 @@ export class RedisSocketRegistry implements SocketRegistryPort {
       [key],
       [String(version), terminal ? '1' : '0', role],
     );
+  }
+
+  /** Unlinks every key of a pattern in bounded batches; repeated keys are harmless. */
+  private async unlinkMatching(pattern: string): Promise<number> {
+    let removed = 0;
+    let cursor = '0';
+    do {
+      const [next, keys] = await this.redis.scan(cursor, 'MATCH', pattern, 'COUNT', 500);
+      if (keys.length > 0) removed += await this.redis.unlink(...keys);
+      cursor = next;
+    } while (cursor !== '0');
+    return removed;
   }
 
   /** Sends the cached script digest on the hot path and loads the script on a cache miss. */

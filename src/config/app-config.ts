@@ -87,6 +87,13 @@ export interface AppConfig
 
   /** Selects paged discovery only after every replica can answer the page protocol. */
   readonly REALTIME_PAGED_RECIPIENTS_ENABLED: boolean;
+
+  /**
+   * Consumes the deletion facts of organization-service after the broker grants their three
+   * durables, erases the presence and connections of a deleted organization and recovers missed
+   * deletions from Organization's export.
+   */
+  readonly REALTIME_ORGANIZATION_DELETION_ENABLED: boolean;
   readonly ORGANIZATION_SERVICE_URL: string;
   // #endregion
 }
@@ -190,6 +197,10 @@ export const appConfigSchema: z.ZodType<AppConfig> = z.object({
     .default('false')
     .transform((value) => value === 'true'),
   REALTIME_PAGED_RECIPIENTS_ENABLED: z
+    .enum(['true', 'false'])
+    .default('false')
+    .transform((value) => value === 'true'),
+  REALTIME_ORGANIZATION_DELETION_ENABLED: z
     .enum(['true', 'false'])
     .default('false')
     .transform((value) => value === 'true'),

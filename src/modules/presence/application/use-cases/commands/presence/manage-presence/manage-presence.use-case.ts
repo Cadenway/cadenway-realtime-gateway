@@ -36,6 +36,11 @@ export class ManagePresence {
     return this.store.expire(limit);
   }
 
+  /** Erases the presence of a deleted organization after its tombstone refuses new writes. */
+  public purgeOrganization(organizationId: string): Promise<number> {
+    return this.store.purgeOrganization(organizationId);
+  }
+
   /** Reads one page of the connection's own organization; null when its authority has ended. */
   public list(connection: PresenceConnection, cursor: string | null): Promise<PresencePage | null> {
     return this.store.list(connection, cursor);

@@ -48,7 +48,7 @@ changes over WebSocket (`realtime.<domain>`). The local listener uses port 3001.
 Event subscriptions cover `task.*`, `comment.created`, `git.*` (behind `REALTIME_GIT_RELAYS_ENABLED`) and `notification.created` and `reminder.due` (behind `REALTIME_PERSONAL_NOTICES_ENABLED`) and
 `user.status-message-changed` (behind `REALTIME_STATUS_MESSAGE_RELAYS_ENABLED`). Session and
 membership invalidations include `organization.ownership-transferred` (behind
-`REALTIME_OWNERSHIP_TRANSFERS_ENABLED`). Presence changes and the `presence:list` snapshot come from Redis.
+`REALTIME_OWNERSHIP_TRANSFERS_ENABLED`). The deletion of an organization (`organization.deletion-scheduled.v1`, `organization.deletion-cancelled.v1` and `organization.deleted.v1`, behind `REALTIME_ORGANIZATION_DELETION_ENABLED`) drops its presence and rooms and keeps a tombstone ([MODULE.md](../src/modules/organization-deletion/MODULE.md)). Presence changes and the `presence:list` snapshot come from Redis.
 
 ## Architectural ownership
 

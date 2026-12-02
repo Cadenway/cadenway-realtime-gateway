@@ -50,6 +50,9 @@ export interface RecipientRegistry extends Pick<SocketRegistryPort, 'readFence'>
   /** Invalidates existing organization leases, including an unreachable transport. */
   invalidateOrganizationLeases(organizationId: string, factId: string): Promise<void>;
 
+  /** Erases a deleted organization's markers, scopes and epochs after its leases are fenced. */
+  purgeOrganization(organizationId: string): Promise<number>;
+
   /** Records that only subscriptions using this owner-verified resource need a new lease. */
   invalidateScope(
     organizationId: string,

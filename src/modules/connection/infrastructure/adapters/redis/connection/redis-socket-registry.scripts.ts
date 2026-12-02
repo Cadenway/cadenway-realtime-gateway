@@ -1,7 +1,7 @@
 import { socketAuthorityLua } from '../../../../../../infrastructure/redis/realtime-socket-authority.js';
 
-// The marker window covers Identity's longest session (30 days) and one ticket (60 seconds).
-const markerWindowMs = (30 * 24 * 60 * 60 + 60) * 1_000;
+/** The marker window covers Identity's longest session (30 days) and one ticket (60 seconds). */
+export const markerWindowMs: number = (30 * 24 * 60 * 60 + 60) * 1_000;
 const maximumResourceRooms = 32;
 const deliveryHandoffMs = 5_000;
 
@@ -22,6 +22,7 @@ local visibility = KEYS[4]
 local organizationLease = KEYS[5]
 local scopePrefix = KEYS[6]
 local notice = KEYS[7]
+local organizationDeletion = KEYS[8]
 local operation = ARGV[1]
 local identity = ARGV[2]
 local sessionVersion = tonumber(ARGV[3])
@@ -51,6 +52,10 @@ if not membership then return false end
 local membershipVersion = membership[1] or '0'
 
 if operation == 'register' then
+  -- A deleted organization never admits a socket again, whatever its other markers say.
+  if organizationDeletion and redis.call('HGET', organizationDeletion, 'deleted') == '1' then
+    return false
+  end
   local storedIdentity = redis.call('HGET', socket, 'identity')
   if storedIdentity then
     if redis.call('HGET', socket, 'registration') ~= requestId then return false end
