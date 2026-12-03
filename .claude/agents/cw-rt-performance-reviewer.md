@@ -4,6 +4,7 @@ description: "Use to review cadenway-realtime-gateway for fan-out cost, slow-con
 tools: Skill, Read, Grep, Glob, Bash
 model: sonnet
 effort: high
+color: yellow
 ---
 
 ## Assignment and execution boundaries

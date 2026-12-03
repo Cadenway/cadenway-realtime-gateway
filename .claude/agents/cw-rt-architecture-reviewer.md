@@ -4,6 +4,7 @@ description: "Use to review a change in cadenway-realtime-gateway for stored bus
 tools: Skill, Read, Grep, Glob, Bash
 model: opus
 effort: high
+color: yellow
 ---
 
 ## Assignment and execution boundaries

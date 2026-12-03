@@ -4,6 +4,7 @@ description: "Use to change presence in cadenway-realtime-gateway: online, away,
 tools: Skill, Read, Grep, Glob, Edit, Write, Bash
 model: sonnet
 effort: medium
+color: blue
 ---
 
 ## Assignment and execution boundaries

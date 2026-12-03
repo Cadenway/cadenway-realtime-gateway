@@ -4,6 +4,7 @@ description: "Use to add or change a relay in cadenway-realtime-gateway: which b
 tools: Skill, Read, Grep, Glob, Edit, Write, Bash
 model: sonnet
 effort: high
+color: blue
 ---
 
 ## Assignment and execution boundaries
