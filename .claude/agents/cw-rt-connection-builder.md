@@ -4,6 +4,7 @@ description: "Use to change how clients connect to cadenway-realtime-gateway: se
 tools: Skill, Read, Grep, Glob, Edit, Write, Bash
 model: opus
 effort: high
+color: blue
 ---
 
 ## Assignment and execution boundaries
