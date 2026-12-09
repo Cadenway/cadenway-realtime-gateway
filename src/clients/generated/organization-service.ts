@@ -3,8 +3,8 @@
  * Do not edit: run `pnpm generate:clients`.
  */
 /**
- * Role in an organization: `owner` ("Propriétaire"), `admin` ("Administrateur"), `member`
- * ("Membre") or `guest` ("Invité").
+ * Role in an organization: `owner` ("Owner"), `admin` ("Administrator"), `member`
+ * ("Member") or `guest` ("Guest").
  */
 export type Role = typeof Role[keyof typeof Role];
 
@@ -348,7 +348,10 @@ const getListDeletedOrganizationsInternalUrl = (params?: ListDeletedOrganization
  * tombstone in the transaction that ends the deletion and appends its
  * `organization.deleted.v1`, so every committed deletion is here, and nothing that did not
  * commit. A tombstone holds the organization id, its deletion time, its owner at that time
- * (`ownerUserId`) and its name, nothing else, so that a consumer that discovers a deletion here
+ * (`ownerUserId`), its name and the `deletionSequence` of the final deletion (returned by
+ * `POST /internal/v1/organization-deletion-states/lookup` only, `null` for a tombstone that
+ * predates it), nothing else, so that a
+ * consumer that discovers a deletion here
  * completes its final side effects as from `organization.deleted.v1` (notification-service
  * sends the last email of the owner); it is never removed. An organization whose deletion is only scheduled is not listed: it may still be
  * cancelled.
